@@ -379,8 +379,8 @@ async def detailed_health_check(
             "message": "Server is running"
         }
         
-        # 2. FFmpeg Check
-        health_report["checks"]["ffmpeg"] = check_ffmpeg()
+        # 2. FFmpeg Check (subprocess must not block the event loop)
+        health_report["checks"]["ffmpeg"] = await asyncio.to_thread(check_ffmpeg)
         
         # 3. Database Check
         health_report["checks"]["database"] = check_database(db)
@@ -395,7 +395,7 @@ async def detailed_health_check(
         health_report["checks"]["channels"] = check_channels(db)
         
         # 7. Streaming Processes (quick)
-        health_report["checks"]["processes"] = check_streaming_processes()
+        health_report["checks"]["processes"] = await asyncio.to_thread(check_streaming_processes)
         
         # 8. Log Analysis (optimized, can be slow - make it optional or limit)
         if analyze_logs:

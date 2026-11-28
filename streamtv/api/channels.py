@@ -52,11 +52,12 @@ def get_all_channels(db: Session = Depends(get_db), include_content_status: bool
             channel = Channel()
             for key, value in row._mapping.items():
                 if key == 'streaming_mode' and value:
-                    # Convert string to enum
-                    try:
-                        setattr(channel, key, StreamingMode(value))
-                    except ValueError:
-                        setattr(channel, key, StreamingMode.TRANSPORT_STREAM_HYBRID)
+                    from ..database.channel_row_hydration import coerce_enum
+                    setattr(
+                        channel,
+                        key,
+                        coerce_enum(StreamingMode, value, StreamingMode.TRANSPORT_STREAM_HYBRID),
+                    )
                 else:
                     setattr(channel, key, value)
             channels.append(channel)
@@ -88,8 +89,8 @@ def get_all_channels(db: Session = Depends(get_db), include_content_status: bool
     else:
         # Return standard ChannelResponse format
         # Handle enum conversion issues by using raw SQL query and manual conversion
-        from ..database.models import StreamingMode, ChannelTranscodeMode, ChannelSubtitleMode, ChannelStreamSelectorMode, ChannelMusicVideoCreditsMode, ChannelSongVideoMode, ChannelIdleBehavior, ChannelPlayoutSource, PlayoutMode
-        
+        from ..database.channel_row_hydration import hydrate_channel_row
+
         result = []
         # Use raw query to avoid SQLAlchemy enum conversion issues
         raw_channels = db.execute(text("""
@@ -105,25 +106,7 @@ def get_all_channels(db: Session = Depends(get_db), include_content_status: bool
         """)).fetchall()
         
         for row in raw_channels:
-            row_dict = dict(row._mapping)
-            # Convert enum strings to proper enum values
-            if row_dict.get('streaming_mode'):
-                try:
-                    row_dict['streaming_mode'] = StreamingMode(row_dict['streaming_mode'])
-                except (ValueError, KeyError):
-                    row_dict['streaming_mode'] = StreamingMode.TRANSPORT_STREAM_HYBRID
-            
-            if row_dict.get('playout_mode'):
-                try:
-                    row_dict['playout_mode'] = PlayoutMode(row_dict['playout_mode'])
-                except (ValueError, KeyError):
-                    row_dict['playout_mode'] = PlayoutMode.CONTINUOUS
-            
-            # Ensure number is string
-            if row_dict.get('number') is not None:
-                row_dict['number'] = str(row_dict['number'])
-            
-            result.append(ChannelResponse(**row_dict))
+            result.append(ChannelResponse(**hydrate_channel_row(dict(row._mapping))))
         return result
 
 

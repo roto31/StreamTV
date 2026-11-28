@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 import re
 
-from ..database.session import SessionLocal, init_db
+from ..database.session import SessionLocal, ensure_schema
 from ..database.models import (
     Channel, MediaItem, Collection, CollectionItem, 
     Playlist, PlaylistItem, StreamSource
@@ -634,8 +634,9 @@ class ChannelImporter:
         with open(yaml_path, 'r', encoding='utf-8') as f:
             data = yaml.safe_load(f)
         
-        # Initialize database
-        init_db()
+        # Tables already exist after server startup. ensure_schema is idempotent
+        # and does not re-spawn migration subprocesses on every YAML import.
+        ensure_schema()
         
         channels_config = data.get('channels', [])
         if not channels_config:

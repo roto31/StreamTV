@@ -444,19 +444,32 @@ async def enrich_series(
                 return summary
             if verbose:
                 print(f"Found {len(collections)} collections")
+            coll_season: Dict[int, Optional[int]] = {}
             for collection in collections:
                 season_match = re.search(r"Season\s+(\d+)", collection.name, re.I)
-                season_from_coll = int(season_match.group(1)) if season_match else None
-                items = (
-                    db.query(CollectionItem)
-                    .filter(CollectionItem.collection_id == collection.id)
-                    .order_by(CollectionItem.order)
-                    .all()
+                coll_season[collection.id] = (
+                    int(season_match.group(1)) if season_match else None
                 )
-                for item in items:
-                    media_item = db.get(MediaItem, item.media_item_id)
-                    if media_item:
-                        work_items.append((media_item, season_from_coll))
+            collection_ids = list(coll_season)
+            items = (
+                db.query(CollectionItem)
+                .filter(CollectionItem.collection_id.in_(collection_ids))
+                .order_by(CollectionItem.collection_id, CollectionItem.order)
+                .all()
+            ) if collection_ids else []
+            media_ids = [item.media_item_id for item in items]
+            media_by_id = {
+                media.id: media
+                for media in (
+                    db.query(MediaItem).filter(MediaItem.id.in_(media_ids)).all()
+                    if media_ids
+                    else []
+                )
+            }
+            for item in items:
+                media_item = media_by_id.get(item.media_item_id)
+                if media_item:
+                    work_items.append((media_item, coll_season.get(item.collection_id)))
 
         metadata_cache: Dict[str, Any] = {}
         for media_item, season_from_coll in work_items:
@@ -485,7 +498,8 @@ async def enrich_series(
                     year=series_year,
                 )
                 metadata_cache[cache_key] = metadata
-                await asyncio.sleep(0.1)
+                if metadata:
+                    await asyncio.sleep(0.1)
 
             if not metadata:
                 if verbose:

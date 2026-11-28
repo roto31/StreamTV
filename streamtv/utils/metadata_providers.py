@@ -14,6 +14,38 @@ from .clock import utc_now_naive
 logger = logging.getLogger(__name__)
 
 
+class _ReusedAsyncClient:
+    """Async context manager that reuses one httpx client per owner and options."""
+
+    def __init__(self, owner: Any, timeout: float, **kwargs: Any) -> None:
+        self._owner = owner
+        self._timeout = timeout
+        self._kwargs = kwargs
+
+    async def __aenter__(self) -> httpx.AsyncClient:
+        auth = self._kwargs.get("auth")
+        auth_key = None
+        if auth is not None:
+            auth_key = (getattr(auth, "username", None), type(auth).__name__)
+        key = (self._timeout, bool(self._kwargs.get("follow_redirects")), auth_key)
+        pool = getattr(self._owner, "_http_pool", None)
+        if pool is None:
+            pool = {}
+            setattr(self._owner, "_http_pool", pool)
+        client = pool.get(key)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(timeout=self._timeout, **self._kwargs)
+            pool[key] = client
+        return client
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:  # type: ignore[no-untyped-def]
+        return False
+
+
+def shared_http(owner: Any, timeout: float, **kwargs: Any) -> _ReusedAsyncClient:
+    return _ReusedAsyncClient(owner, timeout, **kwargs)
+
+
 class TVDBClient:
     """The TVDB (TheTVDB.com) API v4 client for TV show metadata"""
     
@@ -40,7 +72,7 @@ class TVDBClient:
         
         # Otherwise, authenticate with API key (legacy method)
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.post(
                     f"{self.base_url}/login",
                     json={"apikey": self.api_key}
@@ -64,7 +96,7 @@ class TVDBClient:
                 "Accept": "application/json"
             }
             
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 # TVDB v4 uses query parameter 'q' not 'query'
                 response = await client.get(
                     f"{self.base_url}/search",
@@ -119,7 +151,7 @@ class TVDBClient:
             token = await self._ensure_authenticated()
             headers = {"Authorization": f"Bearer {token}"}
             
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.get(
                     f"{self.base_url}/series/{series_id}/extended",
                     headers=headers
@@ -146,7 +178,7 @@ class TVDBClient:
         page = 0
         max_pages = 200  # hard cap (~100k episodes)
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with shared_http(self, 60.0) as client:
             while page < max_pages:
                 response = await client.get(
                     f"{self.base_url}/series/{series_id}/episodes/default",
@@ -235,7 +267,7 @@ class TVMazeClient:
     async def search_show(self, name: str, year: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Search for a TV show by name, optionally filtered by year"""
         try:
-            async with httpx.AsyncClient(timeout=30.0, auth=self._auth()) as client:
+            async with shared_http(self, 30.0, auth=self._auth()) as client:
                 # Use full search to get multiple results if year specified
                 if year:
                     response = await client.get(
@@ -288,7 +320,7 @@ class TVMazeClient:
     ) -> Optional[Dict[str, Any]]:
         """Get episode metadata by season and episode number"""
         try:
-            async with httpx.AsyncClient(timeout=30.0, auth=self._auth()) as client:
+            async with shared_http(self, 30.0, auth=self._auth()) as client:
                 response = await client.get(
                     f"{self.base_url}/shows/{show_id}/episodebynumber",
                     params={"season": season, "number": episode}
@@ -308,8 +340,8 @@ class TVMazeClient:
     async def lookup_by_tvdb_id(self, tvdb_id: int) -> Optional[Dict[str, Any]]:
         """Lookup show by TVDB ID"""
         try:
-            async with httpx.AsyncClient(
-                timeout=30.0, follow_redirects=True, auth=self._auth()
+            async with shared_http(
+                self, 30.0, follow_redirects=True, auth=self._auth()
             ) as client:
                 response = await client.get(
                     f"{self.base_url}/lookup/shows",
@@ -339,7 +371,7 @@ class TMDBClient:
             if year:
                 params["year"] = year
             
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.get(
                     f"{self.base_url}/search/movie",
                     params=params
@@ -415,7 +447,7 @@ class TMDBClient:
     async def get_movie_details(self, movie_id: int) -> Optional[Dict[str, Any]]:
         """Get detailed information about a movie"""
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.get(
                     f"{self.base_url}/movie/{movie_id}",
                     params={
@@ -439,7 +471,7 @@ class TMDBClient:
             if year:
                 params["first_air_date_year"] = year
             
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.get(
                     f"{self.base_url}/search/tv",
                     params=params
@@ -463,7 +495,7 @@ class TMDBClient:
     ) -> Optional[Dict[str, Any]]:
         """Get TV episode metadata"""
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with shared_http(self, 30.0) as client:
                 response = await client.get(
                     f"{self.base_url}/tv/{tv_id}/season/{season}/episode/{episode}",
                     params={"api_key": self.api_key}
