@@ -278,11 +278,12 @@ Guides: wiki [Host wiring](Channel-Creator-MCP-Host-Wiring) ·
 - `create_mister_rogers_channel.py` - Create Mister Rogers channel
 
 #### Channel Rebuilding
-- `rebuild_1980_channel.py` - Rebuild 1980 channel
-- `recreate_1980_channel.py` - Recreate 1980 channel
+- `rebuild_1980_local_schedule.py` - Superseding 1980 Lake Placid schedule rebuild
+- `archive/channel-builders/rebuild_1980_channel.py` - Historical 1980 rebuild (do not run)
+- `archive/channel-builders/recreate_1980_channel.py` - Historical 1980 recreate (do not run)
 - `recreate_1992_channel.py` - Recreate 1992 channel
-- `full_rebuild_1980.py` - Full rebuild of 1980 channel
-- `complete_rebuild_1980.py` - Complete rebuild of 1980 channel
+- `archive/channel-builders/full_rebuild_1980.py` - Historical full 1980 rebuild (do not run)
+- `archive/channel-builders/complete_rebuild_1980.py` - Historical complete 1980 rebuild (do not run)
 
 #### Metadata & Data
 - `enrich_metadata.py` - Enrich media metadata

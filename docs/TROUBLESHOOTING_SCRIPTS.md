@@ -25,7 +25,9 @@ Canonical registry: `streamtv/troubleshooting/script_catalog.py` (no lab IPs or 
 
 **How to use:** Open Settings → Troubleshooting (or the Troubleshooting nav group). Hover a script name for the full tooltip. Confirm before repair actions.
 
-Legacy SwiftDialog menu scripts (`troubleshoot_streamtv.sh`) remain available from Terminal; see below.
+Legacy SwiftDialog menu scripts (`troubleshoot_streamtv.sh`) remain available from Terminal; see below. Canonical copies live in `scripts/`. `docs/troubleshooting/scripts/` symlinks `troubleshoot_plex.sh`, `troubleshoot_streamtv.sh`, `view-logs.sh`, and `test_connectivity.py` at those files.
+
+`scripts/verify_epg_health_loop.sh` is a log wrapper around `scripts/verify_epg_health_loop.py` (`--dry-run` prints checks without applying playout-lag heals).
 
 ## Prerequisites
 

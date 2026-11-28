@@ -2,6 +2,8 @@
 
 This directory contains standalone troubleshooting scripts that can be run from the command line when the web UI is not available.
 
+Canonical copies of `troubleshoot_plex.sh`, `troubleshoot_streamtv.sh`, `view-logs.sh`, and `test_connectivity.py` live under repo `scripts/`. The files here are relative symlinks to those copies. Other scripts in this folder are docs-only.
+
 ## Quick Start
 
 All scripts can be run directly from this directory:
