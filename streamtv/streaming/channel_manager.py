@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from typing import Any, Dict, Optional, AsyncIterator, List
 from datetime import datetime, timedelta, time
 from collections import deque
@@ -18,6 +19,48 @@ from streamtv.utils.clock import utc_now_naive
 
 # Boot priority: archive-primary first, hybrid second, YouTube-only last.
 # YouTube playout defer is per-item (_defer_youtube_playout_until_tuner), not per-channel.
+
+# After mid-stream Archive FFmpeg stall with a tuned client: do not sit on
+# keepalive / cache-wait (Plex freeze → "Can't play this"). Default 20s.
+_DEFAULT_STALL_HANDOFF_SEC = 20.0
+
+
+def is_ffmpeg_stall_error(exc: BaseException) -> bool:
+    """True when mpegts_streamer aborted on STREAMTV_FFMPEG_STALL_SEC silence."""
+    msg = str(exc).lower()
+    return "ffmpeg stalled" in msg or (
+        "no stdout for" in msg and "stall" in msg
+    ) or "under-rate" in msg
+
+
+# Resume the same Archive item after a mid-show stall. At/after this fraction
+# of the known duration the file is done — advance instead of seeking into EOF.
+_STALL_RESUME_ATTEMPTS = 2
+_STALL_EOF_FRACTION = 0.90
+
+
+def stall_resume_seek_seconds(
+    played_sec: float,
+    duration_sec: Optional[float],
+) -> Optional[float]:
+    """Seek offset to resume the same item, or None when the item is finished.
+
+    None tells the caller to advance. A mid-item stall returns how far playback
+    got so a new FFmpeg can continue that episode.
+    """
+    played = max(0.0, float(played_sec))
+    if duration_sec and duration_sec > 0 and played >= float(duration_sec) * _STALL_EOF_FRACTION:
+        return None
+    return played
+
+
+def stall_handoff_sec() -> float:
+    """Max keepalive/cache wait after a stall before advancing (clients tuned)."""
+    try:
+        raw = float(os.environ.get("STREAMTV_STALL_HANDOFF_SEC", str(_DEFAULT_STALL_HANDOFF_SEC)))
+    except ValueError:
+        raw = _DEFAULT_STALL_HANDOFF_SEC
+    return max(5.0, min(raw, 120.0))
 
 
 def _youtube_only_boot_defer() -> frozenset:
@@ -615,30 +658,73 @@ class ChannelStream:
                 if not ready:
                     return False
 
+        stall_failed = False
         if allow_direct:
             import time as _stream_time
-            _first_real_chunk_at: Optional[float] = None
-            try:
-                async for chunk in self.streamer._stream_single_item(
-                    media_item,
-                    self.channel_number,
-                    allow_direct_archive=True,
-                    tune_priority=tune_priority,
-                    archive_tune_seek_seconds=archive_tune_seek_seconds,
-                ):
-                    if not self._is_running or self._abort_current_item_for_tune:
-                        if self._abort_current_item_for_tune:
-                            self._abort_current_item_for_tune = False
-                        break
-                    if _first_real_chunk_at is None:
-                        _first_real_chunk_at = _stream_time.monotonic()
-                    sent = True
-                    self._broadcast_to_clients(chunk)
-            except Exception as direct_exc:
-                logger.warning(
-                    f"Channel {self.channel_number}: direct archive.org failed for "
-                    f"{media_item.title[:60]}, waiting for cache: {direct_exc}"
-                )
+
+            item_duration = float(getattr(media_item, "duration", 0) or 0)
+            played_this_pass = 0.0
+            pass_started = _stream_time.monotonic()
+            # Mid-item stall: resume same episode at played offset (2 attempts);
+            # at >=90% of duration treat as finished and advance.
+            resume_left = _STALL_RESUME_ATTEMPTS
+            while True:
+                try:
+                    async for chunk in self.streamer._stream_single_item(
+                        media_item,
+                        self.channel_number,
+                        allow_direct_archive=True,
+                        tune_priority=tune_priority,
+                        archive_tune_seek_seconds=archive_tune_seek_seconds,
+                    ):
+                        if not self._is_running or self._abort_current_item_for_tune:
+                            if self._abort_current_item_for_tune:
+                                self._abort_current_item_for_tune = False
+                            break
+                        played_this_pass = _stream_time.monotonic() - pass_started
+                        sent = True
+                        self._broadcast_to_clients(chunk)
+                except Exception as direct_exc:
+                    # Mid-stream stall often already sent chunks; treating that as
+                    # success caused hold_partial + keepalive-only → Plex Can't play.
+                    if is_ffmpeg_stall_error(direct_exc):
+                        played_total = archive_tune_seek_seconds + played_this_pass
+                        seek = stall_resume_seek_seconds(played_total, item_duration)
+                        if seek is not None and seek > 0 and resume_left > 0:
+                            resume_left -= 1
+                            archive_tune_seek_seconds = float(seek)
+                            played_this_pass = 0.0
+                            pass_started = _stream_time.monotonic()
+                            logger.warning(
+                                "Channel %s: direct archive.org FFmpeg stall for %s "
+                                "(played=%.0fs duration=%.0fs clients=%s); seeking to %.0fs",
+                                self.channel_number,
+                                media_item.title[:60],
+                                played_total,
+                                item_duration,
+                                self._client_count,
+                                float(seek),
+                            )
+                            continue
+                        stall_failed = True
+                        sent = False
+                        logger.warning(
+                            "Channel %s: direct archive.org FFmpeg stall for %s "
+                            "(played=%.0fs duration=%.0fs clients=%s); advancing",
+                            self.channel_number,
+                            media_item.title[:60],
+                            played_total,
+                            item_duration,
+                            self._client_count,
+                        )
+                        if self._client_count > 0:
+                            return False
+                    logger.warning(
+                        f"Channel {self.channel_number}: direct archive.org failed for "
+                        f"{media_item.title[:60]}, waiting for cache: {direct_exc}"
+                    )
+                    break
+                break
 
         elif media_item.source == StreamSource.ARCHIVE_ORG:
             async for chunk in self.streamer._stream_single_item(
@@ -709,7 +795,11 @@ class ChannelStream:
         from streamtv.config import config
 
         # Guide-aligned tune: hold EPG item until cache fills (large movies may take minutes).
-        if guide_aligned_tune:
+        # Stall handoff: short cap — long keepalive-only waits → Plex Can't play this.
+        handoff = stall_handoff_sec()
+        if stall_failed:
+            wait_deadline = _time.monotonic() + handoff
+        elif guide_aligned_tune:
             wait_deadline = _time.monotonic() + 900.0
         else:
             wait_deadline = _time.monotonic() + 120.0
@@ -730,7 +820,10 @@ class ChannelStream:
                 and media_item.source == StreamSource.ARCHIVE_ORG
             ):
                 guide_aligned_tune = True
-                wait_deadline = max(wait_deadline, _time.monotonic() + 900.0)
+                if stall_failed:
+                    wait_deadline = max(wait_deadline, _time.monotonic() + handoff)
+                else:
+                    wait_deadline = max(wait_deadline, _time.monotonic() + 900.0)
                 late_seek = self._consume_archive_tune_seek_seconds(eligible=True)
                 if late_seek > 0:
                     archive_tune_seek_seconds = late_seek
@@ -753,6 +846,17 @@ class ChannelStream:
                         sent = True
                         self._broadcast_to_clients(chunk)
                 except Exception as direct_exc:
+                    if is_ffmpeg_stall_error(direct_exc):
+                        stall_failed = True
+                        sent = False
+                        wait_deadline = min(wait_deadline, _time.monotonic() + handoff)
+                        logger.warning(
+                            "Channel %s: tune-time FFmpeg stall for %s; stall handoff",
+                            self.channel_number,
+                            media_item.title[:60],
+                        )
+                        if self._client_count > 0:
+                            return False
                     logger.warning(
                         f"Channel {self.channel_number}: tune-time archive.org stream "
                         f"failed for {media_item.title[:60]}: {direct_exc}"
@@ -764,6 +868,18 @@ class ChannelStream:
             if has_clients:
                 if client_wait_started is None:
                     client_wait_started = _time.monotonic()
+                elif (
+                    stall_failed
+                    and (_time.monotonic() - client_wait_started) >= handoff
+                ):
+                    logger.warning(
+                        "Channel %s: stall handoff cache wait exhausted for %s "
+                        "(%.0fs); advancing",
+                        self.channel_number,
+                        media_item.title[:60],
+                        handoff,
+                    )
+                    return False
                 if not logged_waiting:
                     logger.info(
                         f"Channel {self.channel_number}: clients waiting, polling cache for "

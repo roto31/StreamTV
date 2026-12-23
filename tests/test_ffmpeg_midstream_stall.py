@@ -86,6 +86,72 @@ def test_copy_path_rate_ok_does_not_abort() -> None:
     )
 
 
+def test_recent_window_does_not_abort_on_zero_silence() -> None:
+    """Bundys 22:28:26: silence 0.0s must not kill (that -ss-resumed the show)."""
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=0.0,
+            stall_limit_sec=90.0,
+            bytes_yielded=80_000_000,
+            first_silence_event=True,
+            elapsed_sec=1400.0,
+            recent_bytes=24_000,
+            recent_window_sec=20.0,
+        )
+        == "warn"
+    )
+
+
+def test_recent_window_aborts_eof_trickle_after_healthy_episode() -> None:
+    """Lifetime average stays high after a full show; last 20s does not."""
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=15.0,
+            stall_limit_sec=90.0,
+            bytes_yielded=80_000_000,
+            first_silence_event=False,
+            elapsed_sec=1400.0,
+            recent_bytes=24_000,
+            recent_window_sec=20.0,
+        )
+        == "abort"
+    )
+
+
+def test_recent_window_ignores_slow_open() -> None:
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=0.0,
+            stall_limit_sec=90.0,
+            bytes_yielded=2_000_000,
+            first_silence_event=False,
+            elapsed_sec=30.0,
+            recent_bytes=8_000,
+            recent_window_sec=20.0,
+        )
+        == "continue"
+    )
+
+
+def test_recent_window_healthy_copy_continues() -> None:
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=5.0,
+            stall_limit_sec=90.0,
+            bytes_yielded=80_000_000,
+            first_silence_event=True,
+            elapsed_sec=600.0,
+            recent_bytes=2_000_000,
+            recent_window_sec=20.0,
+        )
+        == "warn"
+    )
+
+
 def test_overlay_true_hang_still_aborts() -> None:
     assert (
         midstream_stall_decision(

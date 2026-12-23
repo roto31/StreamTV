@@ -303,7 +303,6 @@ DOCS_FILES = {
     "first_channel": "docs/guides/FIRST_CHANNEL_15_MIN.md",
     "core_operator_quickstart": "docs/guides/CORE_OPERATOR_QUICKSTART.md",
     "epg_sync_classes": "docs/guides/EPG_SYNC_CLASSES.md",
-    "vimeo_bedrock_gate": "docs/guides/VIMEO_BEDROCK_GATE.md",
     "architecture": "ARCHITECTURE.md",
     "backup_restore": "docs/guides/BACKUP_RESTORE.md",
     "soft_deploy": "docs/guides/SOFT_DEPLOY.md",

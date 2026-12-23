@@ -77,7 +77,7 @@
                 },
                 "source": {
                   "type": "string",
-                  "enum": ["youtube", "archive", "archive_org", "plex", "pbs", "vimeo"],
+                  "enum": ["youtube", "archive", "archive_org", "plex", "pbs"],
                   "description": "Source platform"
                 },
                 "url": {

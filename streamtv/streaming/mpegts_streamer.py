@@ -97,6 +97,27 @@ def _normalize_media_lang(code: Optional[str]) -> str:
 # 16 KiB/s is far below 480p H.264; overlay encodes are excluded.
 ARCHIVE_MIN_YIELD_BPS = 16 * 1024
 ARCHIVE_MIN_YIELD_ELAPSED_SEC = 15.0
+# EOF hang: a full episode keeps the lifetime average healthy, then -re copy
+# dribbles (or reconnect noise) forever and resets the 90s silence timer.
+# Judge only the recent window, and only after the stream has been up long
+# enough that a slow Archive open is not the window.
+ARCHIVE_RECENT_WINDOW_SEC = 20.0
+ARCHIVE_RECENT_MIN_ELAPSED_SEC = 45.0
+# A 5s read timeout often starts with silence ≈ 0. Do not treat that tick as an
+# EOF hang — a chunk just arrived and reset the timer (Bundys killed at 0.0s,
+# then -ss resume restarted playback).
+ARCHIVE_RECENT_MIN_SILENCE_SEC = 15.0
+
+
+def recent_yield_bytes(
+    samples: list[tuple[float, int]],
+    *,
+    now: float,
+    window_sec: float,
+) -> int:
+    """Bytes yielded with timestamp >= now - window_sec."""
+    cutoff = now - window_sec
+    return sum(n for ts, n in samples if ts >= cutoff)
 
 
 def midstream_stall_decision(
@@ -107,6 +128,8 @@ def midstream_stall_decision(
     bytes_yielded: int,
     first_silence_event: bool,
     elapsed_sec: float = 0.0,
+    recent_bytes: Optional[int] = None,
+    recent_window_sec: float = 0.0,
 ) -> str:
     """Lesson 41 + 59: abort true hangs; overlay encode pauses are not warnings.
 
@@ -116,11 +139,22 @@ def midstream_stall_decision(
 
     A trickle (one chunk every few seconds) resets consecutive silence forever.
     Abort that under-rate copy path so the caller can restart the input.
+    Lifetime average misses an EOF hang after a healthy episode; the recent
+    window catches that.
     """
     if (
         not overlay_active
         and elapsed_sec >= ARCHIVE_MIN_YIELD_ELAPSED_SEC
         and bytes_yielded / elapsed_sec < ARCHIVE_MIN_YIELD_BPS
+    ):
+        return "abort"
+    if (
+        not overlay_active
+        and recent_bytes is not None
+        and recent_window_sec > 0
+        and silence_sec >= ARCHIVE_RECENT_MIN_SILENCE_SEC
+        and elapsed_sec >= ARCHIVE_RECENT_MIN_ELAPSED_SEC
+        and recent_bytes / recent_window_sec < ARCHIVE_MIN_YIELD_BPS
     ):
         return "abort"
     if silence_sec >= stall_limit_sec:
@@ -1431,6 +1465,21 @@ class MPEGTSStreamer:
             stall_silence_started: Optional[float] = None
             bytes_yielded = 0
             yield_started: Optional[float] = None
+            recent_samples: list[tuple[float, int]] = []
+
+            def _note_yield(nbytes: int) -> None:
+                now_y = time.monotonic()
+                recent_samples.append((now_y, nbytes))
+                cutoff = now_y - ARCHIVE_RECENT_WINDOW_SEC
+                while recent_samples and recent_samples[0][0] < cutoff:
+                    recent_samples.pop(0)
+
+            def _recent_now() -> int:
+                return recent_yield_bytes(
+                    recent_samples,
+                    now=time.monotonic(),
+                    window_sec=ARCHIVE_RECENT_WINDOW_SEC,
+                )
             
             while True:
                 try:
@@ -1470,7 +1519,9 @@ class MPEGTSStreamer:
                     if yield_started is None:
                         yield_started = time.monotonic()
                     bytes_yielded += len(chunk)
+                    _note_yield(len(chunk))
                     elapsed_yield = time.monotonic() - yield_started
+                    recent_bytes = _recent_now()
                     if midstream_stall_decision(
                         overlay_active=overlay_active,
                         silence_sec=0.0,
@@ -1478,12 +1529,15 @@ class MPEGTSStreamer:
                         bytes_yielded=bytes_yielded,
                         first_silence_event=False,
                         elapsed_sec=elapsed_yield,
+                        recent_bytes=recent_bytes,
+                        recent_window_sec=ARCHIVE_RECENT_WINDOW_SEC,
                     ) == "abort":
                         logger.error(
-                            "FFmpeg under-rate — %.0f B/s over %.0fs "
-                            "(floor=%d B/s); terminating pid=%s url=%s…",
-                            bytes_yielded / elapsed_yield,
-                            elapsed_yield,
+                            "FFmpeg stalled — under-rate %.0f B/s lifetime / "
+                            "%d B in last %.0fs (floor=%d B/s); terminating pid=%s url=%s…",
+                            bytes_yielded / max(elapsed_yield, 0.001),
+                            recent_bytes,
+                            ARCHIVE_RECENT_WINDOW_SEC,
                             ARCHIVE_MIN_YIELD_BPS,
                             getattr(process, "pid", None),
                             (primary_url or "")[:80],
@@ -1494,8 +1548,9 @@ class MPEGTSStreamer:
                             pass
                         await stderr_task
                         raise RuntimeError(
-                            f"FFmpeg under-rate — {bytes_yielded / elapsed_yield:.0f} B/s "
-                            f"over {elapsed_yield:.0f}s (floor={ARCHIVE_MIN_YIELD_BPS})"
+                            "FFmpeg stalled — no stdout for recent window "
+                            f"({recent_bytes} B / {ARCHIVE_RECENT_WINDOW_SEC:.0f}s, "
+                            f"floor={ARCHIVE_MIN_YIELD_BPS} B/s)"
                         )
                     yield chunk
                     
@@ -1568,6 +1623,8 @@ class MPEGTSStreamer:
                             bytes_yielded=bytes_yielded,
                             first_silence_event=first_silence_event,
                             elapsed_sec=elapsed,
+                            recent_bytes=_recent_now(),
+                            recent_window_sec=ARCHIVE_RECENT_WINDOW_SEC,
                         )
                         if stall_action == "warn":
                             logger.warning(

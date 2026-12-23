@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from streamtv.ffmpeg.constants import YOUTUBE_EXTRACTOR_ARGS
 from streamtv.youtube.ydl_opts import youtube_ydl_opts
 
@@ -29,3 +31,17 @@ def test_youtube_ydl_opts_includes_ejs_from_config(monkeypatch: pytest.MonkeyPat
     assert "ejs:github" in opts["remote_components"]
     assert "js_runtimes" in opts
     assert "deno" in opts["js_runtimes"]
+
+
+def test_youtube_ydl_opts_sets_ffmpeg_location_from_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from streamtv.config import config
+
+    fake = tmp_path / "ffmpeg"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(config.ffmpeg, "ffmpeg_path", str(fake))
+    monkeypatch.setattr("streamtv.youtube.ydl_opts.shutil.which", lambda _n: None)
+    opts = youtube_ydl_opts()
+    assert opts["ffmpeg_location"] == str(fake)

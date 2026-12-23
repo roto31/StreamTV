@@ -326,12 +326,19 @@ def check_ffmpeg_status() -> Dict:
     }
     
     try:
-        ffmpeg_path = shutil.which("ffmpeg")
+        # Prefer configured path — LaunchAgent/nohup PATH is often /usr/bin:/bin only
+        # while Homebrew ffmpeg lives at config.ffmpeg.ffmpeg_path.
+        configured = (getattr(config.ffmpeg, "ffmpeg_path", None) or "").strip()
+        ffmpeg_path = None
+        if configured and (Path(configured).is_file() or shutil.which(configured)):
+            ffmpeg_path = configured
+        if not ffmpeg_path:
+            ffmpeg_path = shutil.which("ffmpeg")
         if ffmpeg_path:
             status["installed"] = True
             try:
                 result = subprocess.run(
-                    ["ffmpeg", "-version"],
+                    [ffmpeg_path, "-version"],
                     capture_output=True,
                     text=True,
                     timeout=5
