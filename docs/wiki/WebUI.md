@@ -2,69 +2,87 @@
 
 StreamTV WebUI is the browser admin for the local server, usually `http://127.0.0.1:8410/`. The macOS app can show the same UI in its Web UI sidebar.
 
-This wiki section is split by function area. Each screen has its own page. Screenshots use numbered callouts. When a screen has many controls, the number is defined in the callout map. Primary buttons also have an arrow and a text box.
+Pages below follow the WebUI sidebar. Dashboard and Player are the top links. The other pages match the sidebar headings. Screenshots use numbered callouts. Primary buttons also have an arrow and a text box.
 
-## Start here
+## Contents
 
-- [WebUI Shell](WebUI-Shell) — app bar and sidebar
-- [Dashboard and Player](WebUI-Dashboard-and-Player)
-- [Channels](WebUI-Channels)
-- [Media](WebUI-Media)
-- [Scheduling](WebUI-Scheduling)
-- [Settings](WebUI-Settings)
-- [Troubleshooting](WebUI-Troubleshooting)
-- [System logs](WebUI-System-Logs)
-- [Help](WebUI-Help)
-- [Authentication and setup](WebUI-Authentication)
+- [Shell](WebUI#shell) — app bar and sidebar
+- [Dashboard](WebUI-Dashboard) — `/`
+- [Player](WebUI-Player) — `/player`
+- [Channels](WebUI-Channels) — Manage Channels, Channel Builder, Import Channels
+- [Media](WebUI-Media) — Media Items, Playlists
+- [Scheduling](WebUI-Scheduling) — Playouts, Schedules
+- [Settings](WebUI-Settings) — Overview, Transcoding, FFmpeg, HDHomeRun, Playout, Plex API, Source Authentication, Backup & Restore, Updates, AI Ops
+- [Troubleshooting](WebUI-Troubleshooting) — Scripts, Health Check, Test Stream, Cache Status
+- [System](WebUI-System) — Streaming Logs, Plex Server Logs
+- [Help](WebUI-Help) — Documentation guides, OpenAPI, ReDoc
+- [First-run setup](WebUI#first-run-setup) — `/setup`
 
-## Screen matrix
+## Shell
 
-| Area | Screen | URL |
-|------|--------|-----|
-| Shell | [WebUI Shell](WebUI-Shell) | shared chrome |
-| Dashboard and Player | [Dashboard](WebUI-Dashboard) | `/` |
-| Dashboard and Player | [Player](WebUI-Player) | `/player` |
-| Channels | [Manage Channels](WebUI-Manage-Channels) | `/channels` |
-| Channels | [Channel Builder](WebUI-Channel-Builder) | `/builder` |
-| Channels | [Import Channels](WebUI-Import-Channels) | `/import` |
-| Media | [Media Items](WebUI-Media-Items) | `/media` |
-| Media | [Playlists](WebUI-Playlists) | `/playlists` |
-| Scheduling | [Playouts](WebUI-Playouts) | `/playouts` |
-| Scheduling | [Schedules](WebUI-Schedules) | `/schedules` |
-| Settings | [Settings Overview](WebUI-Settings-Overview) | `/settings` |
-| Settings | [Transcoding](WebUI-Transcoding) | `/settings/transcoding` |
-| Settings | [FFmpeg Settings](WebUI-FFmpeg) | `/settings/ffmpeg` |
-| Settings | [FFmpeg Profiles](WebUI-FFmpeg-Profiles) | `/settings/ffmpeg-profiles` |
-| Settings | [HDHomeRun Settings](WebUI-HDHomeRun) | `/settings/hdhr` |
-| Settings | [Playout Settings](WebUI-Playout-Settings) | `/settings/playout` |
-| Settings | [Plex API Integration](WebUI-Plex-API) | `/settings/plex` |
-| Settings | [Source Authentication](WebUI-Source-Authentication) | `/settings/auth` |
-| Settings | [Backup and Restore](WebUI-Backup-and-Restore) | `/settings/backup` |
-| Settings | [Updates](WebUI-Updates) | `/settings/updates` |
-| Settings | [AI Ops](WebUI-AI-Ops) | `/settings/ai-ops` |
-| Troubleshooting | [Troubleshooting Scripts](WebUI-Troubleshooting-Scripts) | `/settings/troubleshooting` |
-| Troubleshooting | [Health Check](WebUI-Health-Check) | `/health-check` |
-| Troubleshooting | [Test Stream](WebUI-Test-Stream) | `/test-stream` |
-| Troubleshooting | [Cache Status](WebUI-Cache-Status) | `/cache` |
-| System logs | [Streaming Logs](WebUI-Streaming-Logs) | `/logs` |
-| System logs | [Plex Server Logs](WebUI-Plex-Server-Logs) | `/plex-logs` |
-| Help | [Documentation](WebUI-Documentation) | `/documentation` |
-| Help | [Quick Start guide](WebUI-Guide-Quick-Start) | `/docs/quick_start` |
-| Help | [Beginner guide](WebUI-Guide-Beginner) | `/docs/beginner` |
-| Help | [Installation guide](WebUI-Guide-Installation) | `/docs/installation` |
-| Help | [Path Independence guide](WebUI-Guide-Path-Independence) | `/docs/path_independence` |
-| Help | [GUI Installer guide](WebUI-Guide-GUI-Installer) | `/docs/gui_installer` |
-| Help | [SwiftUI Installer guide](WebUI-Guide-SwiftUI-Installer) | `/docs/swiftui_installer` |
-| Help | [SwiftUI Complete guide](WebUI-Guide-SwiftUI-Complete) | `/docs/swiftui_readme` |
-| Help | [SwiftUI Quick Start guide](WebUI-Guide-SwiftUI-Quick-Start) | `/docs/swiftui_quick_start` |
-| Help | [Building SwiftUI guide](WebUI-Guide-SwiftUI-Build) | `/docs/swiftui_build` |
-| Help | [Troubleshooting guide](WebUI-Guide-Troubleshooting) | `/docs/troubleshooting` |
-| Help | [OpenAPI Swagger](WebUI-OpenAPI) | `/docs` |
-| Help | [ReDoc](WebUI-ReDoc) | `/redoc` |
-| Authentication and setup | [First-run Setup](WebUI-First-Run-Setup) | `/setup` |
-| Authentication and setup | [Authentication Setup](WebUI-Authentication-Setup) | `/auth/setup` |
-| Authentication and setup | [YouTube Authentication](WebUI-YouTube-Authentication) | `/api/auth/youtube` |
-| Authentication and setup | [Archive.org Authentication](WebUI-Archive-Authentication) | `/api/auth/archive` |
+Shared app bar and sidebar. Every admin screen uses this chrome. Channel Builder hides the sidebar.
+
+Numbers on the screenshot match the definition list. Arrows and text boxes mark the primary controls.
+
+![WebUI shell](images/webui/01-shell.png)
+
+### Callout map
+
+| # | Item | Definition |
+|---|------|------------|
+| 1 | Menu | Collapses or expands the left navigation drawer. |
+| 2 | Search | Finds pages, channels, and media. Press / to focus. |
+| 3 | M3U | Opens the IPTV playlist at /iptv/channels.m3u. |
+| 4 | XMLTV | Opens the programme guide at /iptv/xmltv.xml. |
+| 5 | API | Opens Swagger UI at /docs. |
+| 6 | Appearance | Toggles light and dark appearance. |
+| 7 | Online | Shows whether the WebUI can reach the StreamTV API. |
+| 8 | Dashboard | Platform status overview. |
+| 9 | Player | Browser preview of live channels. |
+| 10 | Manage Channels | Channel inventory, enablement, icons, and preview. |
+| 11 | Channel Builder | Guided channel creation from Archive.org or YouTube. |
+| 12 | Import Channels | Load channel YAML from disk. |
+| 13 | Media Items | Ingested asset library. |
+| 14 | Playlists | Playlist inventory and channel mapping. |
+| 15 | Playouts | Live schedule state and playout refresh. |
+| 16 | Schedules | Read-only on-disk YAML schedule inventory. |
+| 17 | Settings Overview | Hub for transcoding, tuner, Plex, auth, backup, and updates. |
+| 18 | Transcoding | Global FFmpeg runtime and optional channel profiles. |
+| 19 | HDHomeRun | Virtual tuner identity, tuner count, and SSDP. |
+| 20 | Playout | How many days of schedule are built ahead. |
+| 21 | Plex API | Plex Media Server URL and token for guide reload. |
+
+### Function matrix
+
+| Function | Control | Result | Notes |
+|---|---|---|---|
+| Navigate | Sidebar link | Opens that admin screen | Active item is highlighted |
+| Export lineup | M3U / XMLTV | Opens tuner playlist or guide | Used by Plex, Emby, Jellyfin |
+| Inspect API | API | Opens Swagger UI | ReDoc is under Help |
+| Find a screen | Search or / | Jumps to a matching page | Also searches channels and media |
+
+### Also on this screen
+
+Sidebar items below the fold, documented on their own pages: Source Authentication, Backup & Restore, Updates, Troubleshooting scripts, Health Check, Test Stream, Cache Status, Streaming Logs, Plex Server Logs, and the Documentation menu.
+
+## First-run setup
+
+Shown only before setup is complete. After setup, /setup redirects to the Dashboard. The form covers install location, optional samples, Plex AAC, and dependency freshness. This configured host redirects, so the Dashboard screenshot is not reused here.
+
+This screen has no screenshot on the configured host.
+
+### Callout map
+
+| # | Item | Definition |
+|---|------|------------|
+| 1 | Redirect | On a configured host, opening /setup lands on the Dashboard. Complete first-run from a fresh install, or follow the First-Run-Setup wiki page. |
+
+### Function matrix
+
+| Function | Control | Result | Notes |
+|---|---|---|---|
+| Fresh install | /setup | Walks through first-run choices | See First-Run-Setup |
+| Configured host | /setup | Redirects to / | Factory reset is the path back to first-run |
 
 ## Retired routes
 

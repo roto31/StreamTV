@@ -1,6 +1,8 @@
 # Player
 
-**Area:** [Dashboard and Player](WebUI-Dashboard-and-Player) · **URL:** `/player` · [WebUI index](WebUI) · [Shell](WebUI-Shell)
+[WebUI](WebUI)
+
+**URL:** `/player`
 
 Browser preview of a live channel using MPEG-TS and mpegts.js. Use it as a troubleshooting tool: if Player shows picture and motion, StreamTV playout is healthy and a later failure is in Plex, the tuner client, or the network path. The still and recording below are channel 80, Magnum P.I. Complete Series, not the demo channel.
 
@@ -38,5 +40,3 @@ Numbers on the screenshot match the definition list. Arrows and text boxes mark 
 ## Also on this screen
 
 Troubleshooting use: open `/player?channel=80` or click a channel tile. If the name, stream URL, and moving picture appear, StreamTV is playing that channel. Then compare the same channel in Plex. If Player is healthy and Plex fails, check the tuner client, Plex logs, and host AAC/transcode path. If Player stays black, use Test Stream only for a single media ID; a channel failure belongs on Player, Streaming Logs, and Health Check. Screen recording: [channel 80 Player playback](images/webui/player-channel-80.mp4). Inline motion: ![Channel 80 playing](images/webui/player-channel-80.gif).
-
-Shared app bar and sidebar numbers are defined on [WebUI Shell](WebUI-Shell).

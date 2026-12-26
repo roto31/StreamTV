@@ -1,6 +1,8 @@
 # Dashboard
 
-**Area:** [Dashboard and Player](WebUI-Dashboard-and-Player) · **URL:** `/` · [WebUI index](WebUI) · [Shell](WebUI-Shell)
+[WebUI](WebUI)
+
+**URL:** `/`
 
 Platform status overview: source sign-in, FFmpeg, Plex API, StreamTV API, and authentication APIs.
 
@@ -28,5 +30,3 @@ Numbers on the screenshot match the definition list. Arrows and text boxes mark 
 | Check sources | Status rows | Green means signed in and reachable | A red or yellow row links to the matching auth page |
 | Start a channel | Quick links | Opens Builder, Import, or Auth | Does not change playout by itself |
 | Confirm APIs | API Status | Reports Plex, StreamTV, and auth endpoints | Plex row covers guide reload, not library browse |
-
-Shared app bar and sidebar numbers are defined on [WebUI Shell](WebUI-Shell).
