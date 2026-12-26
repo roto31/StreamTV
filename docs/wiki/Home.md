@@ -76,6 +76,7 @@ Wiki ASCII diagrams (Expert / Intermediate) are summaries only — if they disag
 ## Wiki pages
 
 - [Documentation Index](Documentation-Index)
+- [WebUI](WebUI) — admin screens, numbered callouts, and function matrices
 - [First-Run-Setup](First-Run-Setup) · [Production-Bootstrap](Production-Bootstrap) · [Core-Dependency-Freshness](Core-Dependency-Freshness)
 - [Plex-Playback-Error-Host](Plex-Playback-Error-Host) · [Channel-Pack-GitOps](Channel-Pack-GitOps) · [In-App-Updates](In-App-Updates)
 - [Implementation & Integrations](Implementation)

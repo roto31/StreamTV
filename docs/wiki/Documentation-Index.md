@@ -89,6 +89,7 @@ Wiki Expert/Intermediate ASCII diagrams are summaries only.
 ## Wiki pages (this wiki)
 
 - [Home](Home) · [macOS](macOS)
+- [WebUI](WebUI) — Dashboard, Player, channels, settings, troubleshooting, logs, and help
 - [First-Run-Setup](First-Run-Setup) · [Production-Bootstrap](Production-Bootstrap) · [SetupDone-and-Factory-Reset](SetupDone-and-Factory-Reset)
 - [Core-Dependency-Freshness](Core-Dependency-Freshness) · [Plex-Playback-Error-Host](Plex-Playback-Error-Host) · [Channel-Pack-GitOps](Channel-Pack-GitOps) · [In-App-Updates](In-App-Updates)
 - [Beginner-Guide](Beginner-Guide) · [Intermediate-Guide](Intermediate-Guide) · [Expert-Guide](Expert-Guide)
