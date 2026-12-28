@@ -8,7 +8,48 @@ from pathlib import Path
 import yaml
 from fastapi.testclient import TestClient
 
+from streamtv.database.models import (
+    Channel,
+    ChannelPlaybackPosition,
+    MediaItem,
+    Playlist,
+    PlaylistItem,
+)
+from streamtv.database.session import SessionLocal
 from streamtv.main import app
+
+UPLOAD_TEST_CHANNEL = "9099"
+UPLOAD_TEST_TITLE = "Upload under test"
+
+
+def _remove_upload_test_channel() -> None:
+    """Remove the synthetic channel the import writes into the live DB.
+
+    The delete API rejects YAML-sourced channels (409), so clean up via the ORM.
+    """
+    with SessionLocal() as db:
+        channel = db.query(Channel).filter(Channel.number == UPLOAD_TEST_CHANNEL).first()
+        if channel is None:
+            return
+        playlist_ids = [
+            row.id for row in db.query(Playlist).filter(Playlist.channel_id == channel.id)
+        ]
+        media_ids = [
+            row.media_item_id
+            for row in db.query(PlaylistItem).filter(PlaylistItem.playlist_id.in_(playlist_ids))
+        ]
+        db.query(PlaylistItem).filter(PlaylistItem.playlist_id.in_(playlist_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Playlist).filter(Playlist.id.in_(playlist_ids)).delete(synchronize_session=False)
+        db.query(ChannelPlaybackPosition).filter(
+            ChannelPlaybackPosition.channel_id == channel.id
+        ).delete(synchronize_session=False)
+        db.query(MediaItem).filter(
+            MediaItem.id.in_(media_ids), MediaItem.title == UPLOAD_TEST_TITLE
+        ).delete(synchronize_session=False)
+        db.delete(channel)
+        db.commit()
 
 
 def _channel_yaml(number: str, stream_id: str, title: str) -> bytes:
@@ -50,7 +91,7 @@ def test_d8_upload_import_ignores_stray_yaml_in_system_temp() -> None:
     )
     try:
         client = TestClient(app)
-        upload = _channel_yaml("9099", shared_id, "Upload under test")
+        upload = _channel_yaml(UPLOAD_TEST_CHANNEL, shared_id, UPLOAD_TEST_TITLE)
         resp = client.post(
             "/api/import/channels/yaml",
             files={"yaml_file": ("upload_d8.yaml", upload, "application/x-yaml")},
@@ -64,3 +105,4 @@ def test_d8_upload_import_ignores_stray_yaml_in_system_temp() -> None:
     finally:
         if conflict_path.exists():
             conflict_path.unlink()
+        _remove_upload_test_channel()

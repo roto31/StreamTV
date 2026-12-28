@@ -86,20 +86,20 @@ def test_copy_path_rate_ok_does_not_abort() -> None:
     )
 
 
-def test_recent_window_does_not_abort_on_zero_silence() -> None:
-    """Bundys 22:28:26: silence 0.0s must not kill (that -ss-resumed the show)."""
+def test_recent_window_aborts_trickle_at_zero_silence() -> None:
+    """CDN drip resets silence; recent under-rate must still abort (Mini-Dev)."""
     assert (
         midstream_stall_decision(
             overlay_active=False,
             silence_sec=0.0,
             stall_limit_sec=90.0,
             bytes_yielded=80_000_000,
-            first_silence_event=True,
+            first_silence_event=False,
             elapsed_sec=1400.0,
             recent_bytes=24_000,
             recent_window_sec=20.0,
         )
-        == "warn"
+        == "abort"
     )
 
 
@@ -160,6 +160,40 @@ def test_overlay_true_hang_still_aborts() -> None:
             stall_limit_sec=90.0,
             bytes_yielded=39_000_000,
             first_silence_event=False,
+        )
+        == "abort"
+    )
+
+
+def test_recent_window_soft_dip_with_healthy_lifetime_continues() -> None:
+    """~16KiB/s for 20s is just under the floor but not an EOF drip (ship gate)."""
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=0.0,
+            stall_limit_sec=25.0,
+            bytes_yielded=80_000_000,
+            first_silence_event=False,
+            elapsed_sec=600.0,
+            recent_bytes=324_488,
+            recent_window_sec=20.0,
+        )
+        == "continue"
+    )
+
+
+def test_recent_window_aborts_five_second_drip() -> None:
+    """~8KiB every 5s over 20s ≈ 1.6KiB/s — well under 16KiB/s floor."""
+    assert (
+        midstream_stall_decision(
+            overlay_active=False,
+            silence_sec=0.0,
+            stall_limit_sec=90.0,
+            bytes_yielded=80_000_000,
+            first_silence_event=False,
+            elapsed_sec=600.0,
+            recent_bytes=4 * 8192,
+            recent_window_sec=20.0,
         )
         == "abort"
     )

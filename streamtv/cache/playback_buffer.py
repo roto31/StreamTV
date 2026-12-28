@@ -12,6 +12,7 @@ from streamtv.config import config
 from streamtv.database.models import MediaItem, StreamSource
 from streamtv.cache.cache_manager import CacheManager
 from streamtv.cache.download_queue import DownloadQueue
+from streamtv.youtube.request_budget import youtube_budget
 from streamtv.cache.playback_mode import (
     playback_mode,
     prefetch_downloads_enabled,
@@ -44,12 +45,28 @@ def youtube_cache_wait_seconds() -> float:
     return max(0.0, raw)
 
 
+
+def youtube_full_cache_cdn_fallback_enabled() -> bool:
+    """Allow stream URL after full-cache tune wait times out.
+
+    Mini-Dev default ON. Prefer resolve + expiry re-resolve over skip/keepalive.
+    Set STREAMTV_YOUTUBE_FULL_CACHE_CDN_FALLBACK=0 to keep skip-item behavior.
+    """
+    import os
+
+    raw = os.environ.get("STREAMTV_YOUTUBE_FULL_CACHE_CDN_FALLBACK", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def resolve_buffer_max_wait_seconds(*, on_tune: bool, yt_full: bool) -> float:
     """Cap blocking wait so Plex tuners do not spin on long RAM-cache fills.
 
-    YouTube full-cache on tune: short cap then skip item (no CDN — mid-stream 403).
+    YouTube full-cache on tune: wait cap then local file, else CDN fallback if enabled.
+    When CDN fallback is on, use the short tune cap so the tuner is not held for 60s.
     """
     if yt_full and on_tune:
+        if youtube_full_cache_cdn_fallback_enabled():
+            return min(youtube_cache_wait_seconds(), tune_max_wait_seconds())
         return min(
             youtube_cache_wait_seconds(),
             max(tune_max_wait_seconds(), _YOUTUBE_TUNE_WAIT_CAP_SEC),
@@ -59,6 +76,38 @@ def resolve_buffer_max_wait_seconds(*, on_tune: bool, yt_full: bool) -> float:
     if on_tune:
         return tune_max_wait_seconds()
     return 120.0
+
+
+def load_detached_media_item(
+    factory: Callable[[], object], media_id: int
+) -> Optional[MediaItem]:
+    """Reload a MediaItem, load download fields, then release the pool slot.
+
+    On-air ``download_now`` must not keep a Session checked out across yt-dlp
+    or a YouTube cool-down sleep (QueuePool exhaustion wedges HTTP / Plex).
+    Columns used after detach are loaded first so Issue 63 does not recur.
+    """
+    db = factory()
+    try:
+        item = db.query(MediaItem).filter(MediaItem.id == media_id).first()
+        if item is None:
+            return None
+        _ = (item.id, item.source, item.source_id, item.url, item.title)
+        db.expunge(item)
+        return item
+    finally:
+        db.close()
+
+
+def _youtube_cooldown_outlasts(deadline: float) -> bool:
+    """True when the shared YouTube cool-down ends after the tune-wait deadline.
+
+    The full-cache download fails immediately during that cool-down, so blocking
+    the tuner for the rest of the window cannot produce a local file.
+    """
+    return youtube_budget().cooldown_remaining() > max(
+        0.0, deadline - time.monotonic()
+    )
 
 
 def _youtube_disk_mp4(cache_manager: CacheManager, source_id: str) -> Optional[Path]:
@@ -115,6 +164,7 @@ async def wait_for_playback_buffer(
     tuner_active: bool,
     on_wait_tick: Optional[Callable[[], None]] = None,
     is_running: Optional[Callable[[], bool]] = None,
+    max_wait_seconds: Optional[float] = None,
 ) -> bool:
     """Block until enough media is buffered, or timeout.
 
@@ -163,6 +213,8 @@ async def wait_for_playback_buffer(
 
     on_tune = tune_only_buffering() and tuner_active
     max_block = resolve_buffer_max_wait_seconds(on_tune=on_tune, yt_full=yt_full)
+    if max_wait_seconds is not None:
+        max_block = min(max_block, float(max_wait_seconds))
     target_sec = min_sec if not on_tune else min(min_sec, max_block)
 
     cache_manager.evict_lru_to_fit(ring_buffer_max_bytes())
@@ -199,14 +251,12 @@ async def wait_for_playback_buffer(
             source_id = media_item.source_id
             if source_id not in download_queue._in_flight:
                 download_queue._in_flight.add(source_id)
+                download_queue.mark_on_air(source_id)
                 factory = download_queue.db_session_factory
 
                 async def _on_air_youtube_download() -> None:
-                    db = factory()
                     try:
-                        from streamtv.database.models import MediaItem as _MI
-
-                        item = db.query(_MI).filter(_MI.id == media_id).first()
+                        item = load_detached_media_item(factory, media_id)
                         if item is None:
                             logger.warning(
                                 "Channel %s: on-air YouTube media_id=%s missing",
@@ -228,8 +278,8 @@ async def wait_for_playback_buffer(
                             exc,
                         )
                     finally:
-                        db.close()
                         download_queue._in_flight.discard(source_id)
+                        download_queue.clear_on_air(source_id)
 
                 asyncio.create_task(_on_air_youtube_download())
         elif tune_only_buffering():
@@ -237,7 +287,7 @@ async def wait_for_playback_buffer(
                 media_item, ring_buffer_max_bytes()
             )
     else:
-        await download_queue.ensure_download_started(media_item)
+        await download_queue.ensure_download_started(media_item, on_air=True)
 
     deadline = wait_started + max_block
     logged = False
@@ -253,16 +303,32 @@ async def wait_for_playback_buffer(
             _adopt_youtube_disk_file(cache_manager, download_queue, media_item)
             return True
 
-        buffered = cache_manager.estimate_buffered_seconds(
-            media_item.source_id, media_item
-        )
-        if buffered >= target_sec:
-            logger.info(
-                f"Channel {channel_number}: playback buffer ready "
-                f"({buffered:.1f}s / {target_sec:.0f}s) for "
+        if (
+            yt_full
+            and on_tune
+            and youtube_full_cache_cdn_fallback_enabled()
+            and _youtube_cooldown_outlasts(deadline)
+        ):
+            logger.warning(
+                f"Channel {channel_number}: YouTube cool-down outlasts the "
+                f"{max_block:.0f}s tune wait; skipping cache wait for "
                 f"{media_item.title[:60]}"
             )
-            return True
+            break
+
+        # youtube_full_cache requires a complete local .mp4 (cache_first_stream_manager
+        # rejects .part with CacheNotReadyError), so do not exit early on .part bytes.
+        if not yt_full:
+            buffered = cache_manager.estimate_buffered_seconds(
+                media_item.source_id, media_item
+            )
+            if buffered >= target_sec:
+                logger.info(
+                    f"Channel {channel_number}: playback buffer ready "
+                    f"({buffered:.1f}s / {target_sec:.0f}s) for "
+                    f"{media_item.title[:60]}"
+                )
+                return True
 
         if not logged:
             if on_tune:
@@ -284,13 +350,20 @@ async def wait_for_playback_buffer(
 
     if on_tune:
         if yt_full:
-            # Refuse googlevideo CDN fallback — signed URL mid-stream 403 stutter.
             if cache_manager.get_cached_path(media_item.source_id) or (
                 cache_manager.get_playable_path(media_item.source_id)
             ):
                 return True
             if _youtube_disk_mp4(cache_manager, media_item.source_id):
                 _adopt_youtube_disk_file(cache_manager, download_queue, media_item)
+                return True
+            if youtube_full_cache_cdn_fallback_enabled():
+                logger.warning(
+                    f"Channel {channel_number}: YouTube full-cache tune wait "
+                    f"({max_block:.0f}s) timed out with no local file for "
+                    f"{media_item.title[:60]}; starting CDN/stream fallback "
+                    f"(STREAMTV_YOUTUBE_FULL_CACHE_CDN_FALLBACK=1)"
+                )
                 return True
             logger.warning(
                 f"Channel {channel_number}: YouTube full-cache tune wait "

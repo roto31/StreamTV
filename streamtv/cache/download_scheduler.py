@@ -187,6 +187,14 @@ class DownloadScheduler:
             max_instances=1,
         )
 
+        scheduler.add_job(
+            self._run_schedule_cleanup,
+            trigger=CronTrigger(minute="*/15"),
+            id="cache_schedule_cleanup",
+            replace_existing=True,
+            max_instances=1,
+        )
+
     # ------------------------------------------------------------------
     # Job handlers
     # ------------------------------------------------------------------
@@ -244,6 +252,11 @@ class DownloadScheduler:
     async def _run_eviction(self) -> None:
         count = self.cache_manager.evict_expired()
         logger.info(f"Scheduled eviction: removed {count} expired entries.")
+
+    async def _run_schedule_cleanup(self) -> None:
+        removed = self.cache_manager.evict_unpinned_ready()
+        if removed:
+            logger.info("Schedule cleanup removed %s cached file(s).", removed)
 
     async def _run_reconcile(self) -> None:
         self.cache_manager.reconcile()

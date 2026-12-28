@@ -1,4 +1,4 @@
-"""Cache directory readiness + deferred start when TunarrRAM is missing.
+"""Cache directory readiness + deferred start when the configured cache volume is missing.
 
 Used by ``streamtv.main`` lifespan — not part of streaming bedrock
 (``streamtv/cache/**``); only orchestrates when CacheManager may start.
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 def cache_volume_status(cache_directory: str) -> Tuple[bool, str]:
     """Return (ready, reason). Ready means parent mount exists and is writable."""
     path = Path(cache_directory).expanduser()
-    # Prefer the volume root for /Volumes/TunarrRAM/...
+    # For /Volumes/<name>/..., the volume itself must be mounted and writable.
     parts = path.parts
     if len(parts) >= 3 and parts[1] == "Volumes":
         volume = Path("/") / parts[1] / parts[2]

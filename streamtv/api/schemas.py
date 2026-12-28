@@ -392,6 +392,7 @@ class FFmpegSettingsBase(BaseModel):
     ffprobe_path: Optional[str] = None
     log_level: Optional[str] = None
     threads: Optional[int] = None
+    apple_silicon: Optional[str] = None
     hwaccel: Optional[str] = None
     hwaccel_device: Optional[str] = None
     extra_flags: Optional[str] = None
@@ -415,6 +416,7 @@ class FFmpegSettingsResponse(BaseModel):
     ffprobe_path: str
     log_level: str
     threads: int
+    apple_silicon: Optional[str] = None
     hwaccel: Optional[str]
     hwaccel_device: Optional[str]
     extra_flags: Optional[str]
@@ -449,7 +451,7 @@ class HDHomeRunSettingsResponse(BaseModel):
     friendly_name: str
     tuner_count: int
     enable_ssdp: bool
-    
+
     model_config = ConfigDict(from_attributes=True)
 
 

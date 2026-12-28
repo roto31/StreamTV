@@ -407,8 +407,14 @@ async def _run_test_connectivity():
         import yt_dlp
         ytdlp_installed = True
         ydl_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': True}
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
+        from ..youtube.request_budget import ON_AIR, acquire_youtube_slot
+
+        if not acquire_youtube_slot(ON_AIR):
+            output.append("✗ YouTube hourly request limit reached; skipped")
+            ytdlp_working = False
+        else:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
             if info:
                 output.append("✓ yt-dlp can access YouTube API")
                 ytdlp_working = True

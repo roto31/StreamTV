@@ -12,8 +12,12 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 
+from streamtv.validation.stream_url_guard import stream_url_problem
+
 IA_MP4_RE = re.compile(r"\.ia\.mp4(?:\?|#|$)", re.IGNORECASE)
 ARCHIVE_URL_RE = re.compile(r"archive\.org/download/[^/]+/.+", re.IGNORECASE)
+ISO_DURATION_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
+CLOCK_DURATION_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})$")
 
 
 @dataclass
@@ -64,6 +68,23 @@ def validate_schedule_sequence(
                 f"{prefix}sequence has {len(all_keys)} `all:` entries but only "
                 f"{len(valid_keys)} content blocks — check for accidental duplication"
             )
+    return report
+
+
+def validate_stream_url_safety(
+    streams: list[dict[str, Any]], *, channel_label: str = ""
+) -> GuardReport:
+    """Block template-like, control-char, or non-network-scheme stream URLs."""
+    report = GuardReport()
+    prefix = f"{channel_label}: " if channel_label else ""
+    for i, stream in enumerate(streams):
+        url = stream.get("url")
+        if url is None or url == "":
+            continue  # missing url is reported by the source-specific guards
+        problem = stream_url_problem(url)
+        if problem:
+            label = stream.get("title") or stream.get("id") or f"stream[{i}]"
+            report.error(f"{prefix}{label}: {problem}")
     return report
 
 
@@ -137,6 +158,56 @@ def warn_library_shrink(
     return report
 
 
+def _duration_seconds(value: Any) -> Optional[int]:
+    """Seconds for an ISO 8601 `PT1H2M3S` runtime or an `HH:MM:SS` slot duration."""
+    text = str(value or "").strip()
+    iso = ISO_DURATION_RE.match(text)
+    if iso and any(iso.groups()):
+        hours, minutes, seconds = (int(g or 0) for g in iso.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    clock = CLOCK_DURATION_RE.match(text)
+    if clock:
+        hours, minutes, seconds = (int(g) for g in clock.groups())
+        return hours * 3600 + minutes * 60 + seconds or None
+    return None
+
+
+def _content_key_airtime(
+    schedule: dict[str, Any], streams: list[dict[str, Any]]
+) -> dict[str, int]:
+    """Total stream runtime in seconds for each schedule content key."""
+    by_collection: Counter[str] = Counter()
+    for stream in streams:
+        seconds = _duration_seconds(stream.get("runtime"))
+        if seconds:
+            by_collection[str(stream.get("collection") or "")] += seconds
+    return {
+        str(c["key"]): by_collection.get(str(c.get("collection") or ""), 0)
+        for c in (schedule.get("content") or [])
+        if c.get("key")
+    }
+
+
+def _slot_weights(
+    items: list[dict[str, Any]], key_airtime: dict[str, int]
+) -> list[int]:
+    """Airtime weight per slot; slots with unknown airtime get the known mean.
+
+    Falls back to 1 per slot when no slot has a known airtime.
+    """
+    known: list[Optional[int]] = []
+    for it in items:
+        seconds = _duration_seconds(it.get("duration"))
+        if not seconds and it.get("all"):
+            seconds = key_airtime.get(str(it["all"])) or None
+        known.append(seconds)
+    resolved = [w for w in known if w]
+    if not resolved:
+        return [1] * len(items)
+    mean = max(1, round(sum(resolved) / len(resolved)))
+    return [w or mean for w in known]
+
+
 def _is_filler_schedule_key(key: str, title: str = "") -> bool:
     """Commercial / pad rows are allowed to repeat; program rows are not adjacent."""
     k = (key or "").lower()
@@ -156,24 +227,32 @@ def validate_schedule_program_diversity(
     channel_label: str = "",
     max_program_share: float = 0.20,
     max_consecutive_same: int = 1,
+    streams: Optional[list[dict[str, Any]]] = None,
 ) -> GuardReport:
     """Block tiny fill-pool loops and consecutive program repeats (Issue 69).
 
     Daypart loops may reuse program keys across the cycle, but must not:
       - schedule the same non-filler program key back-to-back
-      - let one non-filler key dominate (>max_program_share of program slots)
+      - let one non-filler key dominate (>max_program_share of program airtime)
+
+    Share is measured in airtime when `streams` carry runtimes (a 6 minute pad
+    between multi-hour segments is not a monopoly); otherwise in slots.
     """
     report = GuardReport()
     prefix = f"{channel_label}: " if channel_label else ""
+    key_airtime = _content_key_airtime(schedule, streams or [])
     for seq in schedule.get("sequence") or []:
         items = seq.get("items") or []
+        weights = _slot_weights(items, key_airtime)
         program_keys: list[str] = []
-        for it in items:
+        program_weights: list[int] = []
+        for it, weight in zip(items, weights):
             key = str(it.get("all") or it.get("content") or "")
             title = str(it.get("custom_title") or "")
             if not key or _is_filler_schedule_key(key, title):
                 continue
             program_keys.append(key)
+            program_weights.append(weight)
         if len(program_keys) < 2:
             continue
         # Consecutive identical program keys (always — even on short sequences)
@@ -199,13 +278,17 @@ def validate_schedule_program_diversity(
         if len(program_keys) < 4:
             continue
         counts = Counter(program_keys)
-        top_key, top_n = counts.most_common(1)[0]
-        share = top_n / len(program_keys)
+        airtime_by_key: Counter[str] = Counter()
+        for key, weight in zip(program_keys, program_weights):
+            airtime_by_key[key] += weight
+        top_key, top_airtime = airtime_by_key.most_common(1)[0]
+        top_n = counts[top_key]
+        share = top_airtime / sum(program_weights)
         if share > max_program_share and top_n >= 8:
             report.error(
                 f"{prefix}schedule sequence '{seq.get('key', '?')}' overuses "
-                f"program key '{top_key}' ({top_n}/{len(program_keys)} = "
-                f"{share:.0%} > {max_program_share:.0%}) — Issue 69: do not loop a "
+                f"program key '{top_key}' ({top_n}/{len(program_keys)} slots, "
+                f"{share:.0%} of airtime > {max_program_share:.0%}) — Issue 69: do not loop a "
                 "1-item prog/fill pool for overnight or afternoon pads; rotate "
                 "real inventory and reserve commercial pads for short remainders"
             )
@@ -422,7 +505,10 @@ def validate_unified_channel(
     merged = GuardReport()
     for part in (
         validate_schedule_sequence(schedule, channel_label=label),
-        validate_schedule_program_diversity(schedule, channel_label=label),
+        validate_schedule_program_diversity(
+            schedule, channel_label=label, streams=streams
+        ),
+        validate_stream_url_safety(streams, channel_label=label),
         validate_archive_stream_urls(streams, channel_label=label),
         validate_stream_schedule_ratio(streams, schedule, channel_label=label),
         validate_logo_path(ch, project_root=root, channel_label=label),

@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}AI Ops - StreamTV{% endblock %}
+{% block content %}
+<div class="container" style="max-width:860px;margin:0 auto;padding:24px;">
+  <h1>AI Ops (optional)</h1>
+  <p style="color:var(--text-secondary);">
+    Optional monitoring MCP + gated heals. Does not change playout by default.
+    Live heals require an apply window.
+  </p>
+  <div class="card" style="padding:16px;margin-bottom:16px;">
+    <p><strong>Mode:</strong> <span id="mode">…</span></p>
+    <p><strong>Package:</strong> <span id="pkg">…</span></p>
+    <p><strong>App:</strong> <span id="app">…</span></p>
+    <p><strong>Apply window:</strong> <span id="window">…</span></p>
+    <p id="notes" style="color:var(--text-secondary);"></p>
+  </div>
+  <div class="card" style="padding:16px;margin-bottom:16px;">
+    <h2 style="margin-top:0;">Wire AI hosts</h2>
+    <label>Profile
+      <select id="profile">
+        <option value="observe">observe (read-only)</option>
+        <option value="heal">heal (gated)</option>
+      </select>
+    </label>
+    <div id="hosts" style="margin-top:8px;"></div>
+    <div style="margin-top:12px;">
+      <button type="button" class="btn btn-primary" id="enableBtn">Enable Ops MCP</button>
+      <button type="button" class="btn btn-outlined" id="disableBtn">Remove wiring</button>
+    </div>
+  </div>
+  <div class="card" style="padding:16px;margin-bottom:16px;">
+    <h2 style="margin-top:0;">Apply window / watcher / app</h2>
+    <button type="button" class="btn btn-primary" id="openWindowBtn">Open apply window (30m)</button>
+    <button type="button" class="btn btn-outlined" id="closeWindowBtn">Close window</button>
+    <button type="button" class="btn btn-outlined" id="watchBtn">Run watcher once</button>
+    <button type="button" class="btn btn-outlined" id="buildAppBtn">Build local .app</button>
+    <button type="button" class="btn btn-outlined" id="installAppBtn">Install .app → ~/Applications</button>
+    <pre id="job" style="margin-top:16px;white-space:pre-wrap;font-size:13px;max-height:320px;overflow:auto;"></pre>
+  </div>
+</div>
+<script nonce="{{ request.state.csp_nonce }}">
+whenDomReady(async function () {
+  const hostsEl = document.getElementById('hosts');
+  const job = document.getElementById('job');
+  function selectedHosts() {
+    return Array.from(hostsEl.querySelectorAll('input[type=checkbox]:checked')).map(el => el.value);
+  }
+  async function load() {
+    const r = await fetch('/api/addons/ai-ops/status');
+    const s = await r.json();
+    document.getElementById('mode').textContent = s.mode;
+    document.getElementById('pkg').textContent = s.package_present
+      ? `${s.package_version || '?'} @ ${s.package_path}` : 'missing';
+    document.getElementById('app').textContent = s.app_installed ? s.app_path : 'not installed';
+    const w = s.apply_window || {};
+    document.getElementById('window').textContent = w.open
+      ? `OPEN (${w.seconds_remaining}s left)` : 'closed';
+    document.getElementById('notes').textContent = s.notes || '';
+    hostsEl.innerHTML = '';
+    (s.hosts || []).forEach(id => {
+      const wired = (s.wired_hosts || {})[id];
+      const label = document.createElement('label');
+      label.style.display = 'block';
+      label.innerHTML = `<input type="checkbox" value="${id}" ${wired || id === 'cursor' ? 'checked' : ''}/> ${id}${wired ? ' (wired)' : ''}`;
+      hostsEl.appendChild(label);
+    });
+  }
+  async function post(url, body) {
+    job.textContent = 'Working…';
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    const text = await r.text();
+    try { job.textContent = JSON.stringify(JSON.parse(text), null, 2); }
+    catch { job.textContent = text; }
+    await load();
+  }
+  document.getElementById('enableBtn').onclick = () => post('/api/addons/ai-ops/enable', {
+    hosts: selectedHosts(), mode: 'apply', profile: document.getElementById('profile').value
+  });
+  document.getElementById('disableBtn').onclick = () => post('/api/addons/ai-ops/disable', {
+    hosts: selectedHosts()
+  });
+  document.getElementById('openWindowBtn').onclick = () => post('/api/addons/ai-ops/apply-window/open', {
+    minutes: 30, reason: 'settings'
+  });
+  document.getElementById('closeWindowBtn').onclick = () => post('/api/addons/ai-ops/apply-window/close', {});
+  document.getElementById('watchBtn').onclick = () => post('/api/addons/ai-ops/watcher/once', {
+    notify: false, preview_heals: true
+  });
+  document.getElementById('buildAppBtn').onclick = () => post('/api/addons/ai-ops/build-app', {});
+  document.getElementById('installAppBtn').onclick = () => post('/api/addons/ai-ops/install-app', {});
+  await load();
+});
+</script>
+{% endblock %}

@@ -47,7 +47,9 @@ def _streamer():
     return streamer
 
 
-def _build(case: dict, *, archive_tune_seek_seconds: float = 0.0) -> list[str]:
+def _build(
+    case: dict, *, archive_tune_seek_seconds: float = 0.0, tune_seek_seconds: float = 0.0
+) -> list[str]:
     from streamtv.streaming.mpegts_streamer import MPEGTSStreamer
     from streamtv.streaming.stream_manager import StreamSource
 
@@ -57,6 +59,7 @@ def _build(case: dict, *, archive_tune_seek_seconds: float = 0.0) -> list[str]:
         case["codec_info"],
         source=getattr(StreamSource, case["source"]),
         archive_tune_seek_seconds=archive_tune_seek_seconds,
+        tune_seek_seconds=tune_seek_seconds,
     )
 
 

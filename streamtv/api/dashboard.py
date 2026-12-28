@@ -10,6 +10,7 @@ import shutil
 import logging
 import httpx
 import asyncio
+import time
 import re
 import platform
 from typing import Dict, Optional, List
@@ -239,7 +240,7 @@ async def check_youtube_status() -> Dict:
     return status
 
 async def check_plex_status() -> Dict:
-    """Check Plex status and library availability"""
+    """Check Plex server reachability for Live TV / EPG, not library browse."""
     status = {
         "enabled": False,
         "library_available": False,
@@ -248,72 +249,36 @@ async def check_plex_status() -> Dict:
         "errors": [],
         "base_url": None
     }
-    
+
     try:
-        # Check if Plex is enabled
         if config.plex.enabled and config.plex.base_url and config.plex.token:
             status["enabled"] = True
             status["base_url"] = config.plex.base_url
-            
-            # Check connection to Plex server
             try:
                 async with httpx.AsyncClient(timeout=10.0) as client:
-                    plex_url = f"{config.plex.base_url.rstrip('/')}/library/sections"
+                    plex_url = f"{config.plex.base_url.rstrip('/')}/identity"
                     headers = {"X-Plex-Token": config.plex.token, "Accept": "application/json"}
                     response = await client.get(plex_url, headers=headers)
                     if response.status_code == 200:
                         status["connection_ok"] = True
-                        # Check if libraries are available - try multiple response formats
-                        try:
-                            data = response.json()
-                            # Check for MediaContainer.Directory (standard format)
-                            if "MediaContainer" in data:
-                                media_container = data["MediaContainer"]
-                                # Check for Directory array
-                                if "Directory" in media_container:
-                                    libraries = media_container["Directory"]
-                                    if isinstance(libraries, list):
-                                        status["library_available"] = len(libraries) > 0
-                                    elif isinstance(libraries, dict):
-                                        # Sometimes it's a single library object
-                                        status["library_available"] = True
-                                # Also check size attribute (indicates libraries exist)
-                                elif "size" in media_container and media_container.get("size", 0) > 0:
-                                    status["library_available"] = True
-                        except Exception as json_error:
-                            # If JSON parsing fails, try XML response
-                            try:
-                                # Try XML format
-                                plex_xml_url = f"{config.plex.base_url.rstrip('/')}/library/sections"
-                                headers_xml = {"X-Plex-Token": config.plex.token, "Accept": "text/xml"}
-                                xml_response = await client.get(plex_xml_url, headers=headers_xml)
-                                if xml_response.status_code == 200:
-                                    # If we get a 200 response, libraries are likely available
-                                    status["library_available"] = True
-                            except:
-                                pass
             except Exception as e:
                 logger.warning(f"Plex connection check failed: {e}")
                 status["connection_ok"] = False
-        
-        # Parse errors from logs
+
         status["errors"] = parse_log_errors("plex")
-        
-        # Determine status color
-        # Green: enabled, connected, libraries available, no errors
-        if status["enabled"] and status["connection_ok"] and status["library_available"] and not status["errors"]:
+
+        if status["enabled"] and status["connection_ok"] and not status["errors"]:
             status["status"] = "green"
-        # Yellow: enabled and (connected OR libraries available) - partial functionality
-        elif status["enabled"] and (status["connection_ok"] or status["library_available"]):
+        elif status["enabled"] and status["connection_ok"]:
             status["status"] = "yellow"
         else:
             status["status"] = "red"
-            
+
     except Exception as e:
         logger.error(f"Error checking Plex status: {e}")
         status["errors"] = [str(e)]
         status["status"] = "red"
-    
+
     return status
 
 def check_ffmpeg_status() -> Dict:
@@ -472,46 +437,6 @@ def check_ollama_status() -> Dict:
     
     return status
 
-async def check_pbs_status() -> Dict:
-    """Check PBS authentication and connection status."""
-    status = {
-        "authenticated": False,
-        "connection_ok": False,
-        "status": "red",
-        "errors": [],
-    }
-
-    try:
-        if config.pbs.cookies_file:
-            cookies_path = Path(config.pbs.cookies_file)
-            if cookies_path.exists():
-                status["authenticated"] = True
-        elif config.pbs.use_authentication and config.pbs.username:
-            status["authenticated"] = True
-
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get("https://www.pbs.org", follow_redirects=True)
-                status["connection_ok"] = response.status_code == 200
-        except Exception as e:
-            logger.warning(f"PBS connection check failed: {e}")
-            status["connection_ok"] = False
-
-        status["errors"] = parse_log_errors("pbs")
-
-        if status["authenticated"] and status["connection_ok"] and not status["errors"]:
-            status["status"] = "green"
-        elif status["authenticated"] or status["connection_ok"]:
-            status["status"] = "yellow"
-        else:
-            status["status"] = "red"
-    except Exception as e:
-        logger.error(f"Error checking PBS status: {e}")
-        status["errors"] = [str(e)]
-        status["status"] = "red"
-
-    return status
-
 async def check_streamtv_api_status() -> Dict:
     """Check StreamTV API status - always green if this endpoint is reachable"""
     status = {
@@ -560,15 +485,30 @@ async def check_auth_apis_status() -> Dict:
     
     return status
 
+_status_cache: dict = {"at": 0.0, "body": None}
+_STATUS_TTL_SEC = 30.0
+
+
 @router.get("/dashboard/status")
 async def get_dashboard_status():
+    """Dashboard status, cached for 30s so a 10s check does not run on every poll."""
+    now = time.monotonic()
+    cached = _status_cache["body"]
+    if cached is not None and now - _status_cache["at"] < _STATUS_TTL_SEC:
+        return cached
+    body = await _dashboard_status_uncached()
+    _status_cache["at"] = now
+    _status_cache["body"] = body
+    return body
+
+
+async def _dashboard_status_uncached():
     """Get comprehensive dashboard status for all components"""
     try:
         # Run all async checks in parallel
-        archive_org_status, youtube_status, pbs_status, streamtv_api_status, auth_apis_status = await asyncio.gather(
+        archive_org_status, youtube_status, streamtv_api_status, auth_apis_status = await asyncio.gather(
             check_archive_org_status(),
             check_youtube_status(),
-            check_pbs_status(),
             check_streamtv_api_status(),
             check_auth_apis_status(),
             return_exceptions=True
@@ -579,8 +519,6 @@ async def get_dashboard_status():
             archive_org_status = {"status": "red", "errors": [str(archive_org_status)], "authenticated": False, "connection_ok": False}
         if isinstance(youtube_status, Exception):
             youtube_status = {"status": "red", "errors": [str(youtube_status)], "authenticated": False, "connection_ok": False}
-        if isinstance(pbs_status, Exception):
-            pbs_status = {"status": "red", "errors": [str(pbs_status)], "authenticated": False, "connection_ok": False}
         if isinstance(streamtv_api_status, Exception):
             streamtv_api_status = {"status": "red", "errors": [str(streamtv_api_status)], "available": False}
         if isinstance(auth_apis_status, Exception):
@@ -606,7 +544,6 @@ async def get_dashboard_status():
         return {
             "archive_org": archive_org_status,
             "youtube": youtube_status,
-            "pbs": pbs_status,
             "ffmpeg": ffmpeg_status,
             "plex_api": plex_api_status,
             "streamtv_api": streamtv_api_status,
@@ -619,7 +556,6 @@ async def get_dashboard_status():
         return {
             "archive_org": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "authenticated": False, "connection_ok": False},
             "youtube": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "authenticated": False, "connection_ok": False},
-            "pbs": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "authenticated": False, "connection_ok": False},
             "ffmpeg": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "installed": False},
             "plex_api": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "enabled": False, "configured": False},
             "streamtv_api": {"status": "red", "errors": [f"Status check failed: {str(e)}"], "available": False},

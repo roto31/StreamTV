@@ -154,158 +154,29 @@ def test_compile_draft_minimal() -> None:
 
 def test_detect_pbs_show() -> None:
     kind = detect_url_kind("https://www.pbs.org/show/nature/")
-    assert kind == "pbs_show"
+    assert kind == "pbs"
 
 
-def test_pbs_show_html_harvest() -> None:
-    from pathlib import Path
-
-    from streamtv.builder.pbs_show import harvest_from_html, parse_show_slug
-
-    html = (Path(__file__).parent / "fixtures" / "pbs_nature_show_snippet.html").read_text(
-        encoding="utf-8"
-    )
-    assert parse_show_slug("https://www.pbs.org/show/nature/") == "nature"
-    items = harvest_from_html(html, "https://www.pbs.org/show/nature/")
-    assert len(items) >= 2
-    assert any("nature-forest-ep1" in url for url in items)
+def test_plex_library_url_retired() -> None:
+    url = "plex://127.0.0.1:32400/library/metadata/12345"
+    assert detect_url_kind(url) == "plex"
+    with pytest.raises(ValueError, match="retired"):
+        resolve_single_url(url)
 
 
-def test_expand_pbs_show_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
-    from streamtv.builder import pbs_show
-
-    html = (Path(__file__).parent / "fixtures" / "pbs_nature_show_snippet.html").read_text(
-        encoding="utf-8"
-    )
-
-    class FakeResponse:
-        text = html
-
-        def raise_for_status(self) -> None:
-            return None
-
-    class FakeSession:
-        def get(self, url: str, timeout: int = 60) -> FakeResponse:
-            return FakeResponse()
-
-    monkeypatch.setattr(pbs_show, "load_pbs_session", lambda: FakeSession())
-    monkeypatch.setattr(pbs_show, "extract_season_ids", lambda _html: [])
-
-    expanded = pbs_show.expand_pbs_show("https://www.pbs.org/show/nature/")
-    assert len(expanded) >= 2
-    assert all(item["source"] == "pbs" for item in expanded)
-
-
-def test_channel_schema_allows_pbs_source() -> None:
-    from streamtv.validation import YAMLValidator
-    from pathlib import Path
-
-    validator = YAMLValidator()
-    sample = {
-        "channels": [
-            {
-                "number": "9998",
-                "name": "PBS Test",
-                "streams": [
-                    {
-                        "id": "pbs_vid_1",
-                        "collection": "Nature",
-                        "type": "event",
-                        "source": "pbs",
-                        "url": "https://www.pbs.org/video/nature-ep1/",
-                        "title": "Nature Ep 1",
-                    }
-                ],
-            }
-        ]
-    }
-    validator.validate_channel_data(sample)
-
-
-def test_expand_url_pbs_show(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "streamtv.builder.resolver.expand_pbs_show",
-        lambda url, **kwargs: [
-            {
-                "url": "https://www.pbs.org/video/nature-ep1/",
-                "title": "Nature Ep 1",
-                "source": "pbs",
-                "stream_id": "nature_ep1",
-            }
-        ],
-    )
-    items = expand_url("https://www.pbs.org/show/nature/")
-    assert len(items) == 1
-    assert items[0]["source"] == "pbs"
+def test_pbs_url_retired() -> None:
+    url = "https://www.pbs.org/video/nature-ep1/"
+    assert detect_url_kind(url) == "pbs"
+    with pytest.raises(ValueError, match="retired"):
+        resolve_single_url(url)
+    with pytest.raises(ValueError, match="retired"):
+        expand_url("https://www.pbs.org/show/nature/")
 
 
 def test_expand_url_youtube_single() -> None:
     items = expand_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assert len(items) == 1
     assert items[0]["source"] == "youtube"
-
-
-def test_pbs_episode_filter_skips_trailers() -> None:
-    from streamtv.builder.pbs_episode_filter import filter_full_pbs_episodes, is_full_pbs_episode
-
-    trailer = {"title": "Season 1 Trailer", "duration": 120, "source": "pbs"}
-    episode = {"title": "Forest of the Lynx", "duration": 3200, "source": "pbs"}
-    assert not is_full_pbs_episode(trailer)
-    assert is_full_pbs_episode(episode)
-    filtered = filter_full_pbs_episodes([trailer, episode])
-    assert len(filtered) == 1
-    assert filtered[0]["title"] == "Forest of the Lynx"
-
-
-def test_compile_pbs_draft_defaults_epg_sync_class_c() -> None:
-    draft = BuilderDraft(
-        channel=ChannelInfo(number="2319", name="Nature", primary_collection="Nature"),
-        links=[
-            LinkItem(
-                url="https://www.pbs.org/video/nature-ep1/",
-                status=LinkStatus.OK,
-                source="pbs",
-                stream_id="nature_ep1",
-                title="Nature Ep 1",
-                expanded_from="https://www.pbs.org/show/nature/",
-            )
-        ],
-    )
-    unified = compile_draft_to_unified(draft)
-    assert unified["channel"]["epg_sync_class"] == "C"
-
-
-def test_expand_pbs_show_applies_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
-    from streamtv.builder import pbs_show
-
-    html = (Path(__file__).parent / "fixtures" / "pbs_nature_show_snippet.html").read_text(
-        encoding="utf-8"
-    )
-
-    class FakeResponse:
-        text = html
-
-        def raise_for_status(self) -> None:
-            return None
-
-    class FakeSession:
-        def get(self, url: str, timeout: int = 60) -> FakeResponse:
-            return FakeResponse()
-
-    monkeypatch.setattr(pbs_show, "load_pbs_session", lambda: FakeSession())
-    monkeypatch.setattr(pbs_show, "extract_season_ids", lambda _html: [])
-
-    expanded = pbs_show.expand_pbs_show(
-        "https://www.pbs.org/show/nature/",
-        filter_full_episodes=True,
-        min_episode_seconds=300,
-    )
-    assert expanded
-    assert all(item.get("duration") is None or item["duration"] >= 300 for item in expanded)
 
 
 def test_clean_channel_name_for_series() -> None:

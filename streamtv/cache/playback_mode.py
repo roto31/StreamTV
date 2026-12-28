@@ -87,3 +87,25 @@ def ring_buffer_max_bytes() -> int:
     floor = min(4 * 1024 * 1024, cap) if cap > 0 else 4 * 1024 * 1024
     need = max(from_bytes, floor)
     return min(cap, need) if cap > 0 else need
+
+
+ARCHIVE_RING_HARD_CAP_BYTES = 96 * 1024 * 1024
+
+
+def archive_ring_cap_bytes(moov_end: int) -> int:
+    """Ring cap for a faststart MP4: the whole moov index plus ~stream_buffer_seconds.
+
+    A head that stops inside moov cannot open locally (17.7 MB moov vs 11.2 MB
+    ring on the Mini), so the media runway starts where moov ends.
+    """
+    base = ring_buffer_max_bytes()
+    if moov_end <= 0:
+        return base
+    return max(base, min(moov_end + base, ARCHIVE_RING_HARD_CAP_BYTES))
+
+
+def paced_save_enabled() -> bool:
+    """Save the current and next wall-clock items without full-cache mode."""
+    if not config.cache.enabled:
+        return False
+    return bool(getattr(config.cache, "paced_save", False))

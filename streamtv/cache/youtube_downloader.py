@@ -23,7 +23,13 @@ import yt_dlp
 
 from ..config import config
 from ..ffmpeg.constants import youtube_format_selector
+from ..youtube.request_budget import BACKGROUND, ON_AIR, youtube_budget
 from ..youtube.ydl_opts import youtube_ydl_opts
+
+# Re-check a full request budget at most this often.
+BUDGET_RETRY_SEC = 60.0
+# yt-dlp `-t sleep` preset: pause between extraction requests of one download.
+DOWNLOAD_SLEEP_REQUESTS_SEC = 0.75
 
 logger = logging.getLogger(__name__)
 
@@ -80,12 +86,18 @@ class YouTubeDownloader:
         self,
         url: str,
         format_preference: Optional[str] = None,
+        *,
+        on_air: bool = False,
     ) -> Optional[Path]:
         """Download a single YouTube video.
 
         Args:
             url: YouTube video URL or youtu.be short URL.
             format_preference: Key from _FORMAT_SPECS ("mp4", "webm", "best", "1080p", "720p").
+            on_air: A live tuner is waiting on this file. Skips the shared
+                minimum-delay slot (so it never queues behind prefetch). An
+                active 429 cool-down fails immediately so the download task
+                cannot hold resources for the rest of the hour.
 
         Returns:
             Path to the downloaded file, or None on failure.
@@ -111,7 +123,53 @@ class YouTubeDownloader:
             logger.info(f"Already cached: {video_id} → {existing}")
             return existing
 
-        await self._acquire_rate_limit_slot()
+        budget = youtube_budget()
+        if on_air:
+            remaining = max(
+                YouTubeDownloader._rate_limited_until - time.time(),
+                budget.cooldown_remaining(),
+            )
+            if remaining > 0:
+                from streamtv.utils.download_errors import (
+                    DownloadFailure,
+                    classify_download_error,
+                )
+
+                raise DownloadFailure(
+                    classify_download_error(
+                        (
+                            f"YouTube rate limit active ({remaining:.1f}s remaining). "
+                            "Skipping yt-dlp until cooldown expires."
+                        ),
+                        source="youtube",
+                        http_status=429,
+                        rate_limit_cooldown_seconds=remaining,
+                    )
+                )
+            if not budget.try_acquire(ON_AIR):
+                from streamtv.utils.download_errors import (
+                    DownloadFailure,
+                    classify_download_error,
+                )
+
+                raise DownloadFailure(
+                    classify_download_error(
+                        "YouTube hourly request budget exhausted (rate limit avoided)",
+                        source="youtube",
+                        http_status=429,
+                        rate_limit_cooldown_seconds=max(
+                            budget.cooldown_remaining(), BUDGET_RETRY_SEC
+                        ),
+                    )
+                )
+        else:
+            await self._acquire_rate_limit_slot()
+            while not budget.try_acquire(BACKGROUND):
+                wait = min(max(budget.background_wait_sec(), 1.0), BUDGET_RETRY_SEC)
+                logger.info(
+                    "YouTube budget: background download %s deferred %.0fs", video_id, wait
+                )
+                await asyncio.sleep(wait)
         return await asyncio.get_running_loop().run_in_executor(
             None, self._download_sync, video_id, url, fmt
         )
@@ -165,7 +223,7 @@ class YouTubeDownloader:
     # ------------------------------------------------------------------
 
     def _download_sync(
-        self, video_id: str, url: str, fmt: str
+        self, video_id: str, url: str, fmt: str, *, account_retry: bool = False
     ) -> Optional[Path]:
         """Blocking yt-dlp download (runs inside thread-pool executor)."""
         # RC-8: default "mp4" preference uses the shared H.264+AAC selector so
@@ -183,22 +241,23 @@ class YouTubeDownloader:
             no_warnings=True,
             noprogress=True,
             merge_output_format="mp4",
+            sleep_interval_requests=DOWNLOAD_SLEEP_REQUESTS_SEC,
             postprocessors=[
                 {
                     "key": "FFmpegVideoConvertor",
                     "preferedformat": "mp4",
                 }
             ],
-            **(
-                {"cookiefile": config.youtube.cookies_file}
-                if config.youtube.cookies_file
-                else {}
-            ),
         )
 
+        from streamtv.utils.youtube_cookies import readonly_cookiefile
+
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+            with readonly_cookiefile(config.youtube.cookies_file) as ro_cookies:
+                if ro_cookies:
+                    ydl_opts["cookiefile"] = ro_cookies
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([url])
             # Record successful download time for rate limiting
             YouTubeDownloader._last_download_time = time.time()
             result = self._find_existing(video_id)
@@ -227,14 +286,32 @@ class YouTubeDownloader:
                 classify_download_error,
             )
 
-            if "429" in err_str or "rate limit" in err_str or "too many" in err_str:
-                logger.warning(
-                    f"YouTube rate-limited for {video_id}. "
-                    f"Backing off {self._cooldown}s."
-                )
-                YouTubeDownloader._rate_limited_until = (
-                    time.time() + self._cooldown
-                )
+            if (
+                "429" in err_str
+                or "rate limit" in err_str
+                or "rate-limited" in err_str
+                or "too many" in err_str
+            ):
+                paused = youtube_budget().note_rate_limited(self._cooldown)
+                if paused:
+                    logger.warning(
+                        f"YouTube rate-limited for {video_id}. "
+                        f"Backing off {self._cooldown}s."
+                    )
+                    YouTubeDownloader._rate_limited_until = (
+                        time.time() + self._cooldown
+                    )
+                elif not account_retry:
+                    YouTubeDownloader._rate_limited_until = 0.0
+                    logger.warning(
+                        "YouTube rate-limited for %s; retrying with the fallback account",
+                        video_id,
+                    )
+                    return self._download_sync(
+                        video_id, url, fmt, account_retry=True
+                    )
+                else:
+                    YouTubeDownloader._rate_limited_until = 0.0
                 raise DownloadFailure(
                     classify_download_error(
                         str(exc),
@@ -295,6 +372,17 @@ class YouTubeDownloader:
                 return candidate
         return None
 
+    @staticmethod
+    async def _wait_out_rate_limit_cooldown() -> None:
+        """Wait only for an active 429 cool-down; no lock, no minimum delay."""
+        wait = max(
+            YouTubeDownloader._rate_limited_until - time.time(),
+            youtube_budget().cooldown_remaining(),
+        )
+        if wait > 0:
+            logger.warning(f"YouTube rate-limit active. Waiting {wait:.0f}s …")
+            await asyncio.sleep(wait)
+
     async def _acquire_rate_limit_slot(self) -> None:
         """Block until rate-limit constraints allow the next download."""
         # Lazy-initialise the async lock (must happen inside an event loop)
@@ -304,8 +392,11 @@ class YouTubeDownloader:
         async with YouTubeDownloader._lock:
             # Wait out any active cool-down period (e.g. after 429)
             now = time.time()
-            if YouTubeDownloader._rate_limited_until > now:
-                wait = YouTubeDownloader._rate_limited_until - now
+            wait = max(
+                YouTubeDownloader._rate_limited_until - now,
+                youtube_budget().cooldown_remaining(),
+            )
+            if wait > 0:
                 logger.warning(
                     f"YouTube rate-limit active. Waiting {wait:.0f}s …"
                 )

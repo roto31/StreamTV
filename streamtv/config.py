@@ -34,6 +34,7 @@ class YouTubeConfig(BaseSettings):
     extract_audio: bool = False
     cookies_file: Optional[str] = None  # Path to cookies.txt file for authentication
     cookies_json_file: Optional[str] = None  # Browser JSON export; synced to cookies_file
+    fallback_cookies_file: Optional[str] = None  # Second YouTube account; used after a rate limit
     use_authentication: bool = False  # Enable YouTube authentication
     api_key: Optional[str] = None  # Can be set via STREAMTV_YOUTUBE_API_KEY env var
     oauth_client_id: Optional[str] = None  # Can be set via STREAMTV_YOUTUBE_OAUTH_CLIENT_ID env var
@@ -43,6 +44,9 @@ class YouTubeConfig(BaseSettings):
     rate_limit_backoff_min: float = 300.0
     rate_limit_backoff_max: float = 3600.0
     rate_limit_backoff_multiplier: float = 2.0
+    # Hourly yt-dlp request budget shared by tunes and background caching.
+    max_requests_per_hour: int = 127
+    background_request_share: float = 0.5
     enable_request_queue: bool = True
     js_runtime: Optional[str] = None
     remote_components: Optional[str] = None
@@ -101,6 +105,7 @@ class FFmpegConfig(BaseSettings):
     ffprobe_path: str = "/usr/local/bin/ffprobe"
     log_level: str = "info"
     threads: int = 0
+    apple_silicon: Optional[str] = None
     hwaccel: Optional[str] = None
     hwaccel_device: Optional[str] = None
     extra_flags: Optional[str] = None
@@ -228,6 +233,8 @@ class CacheConfig(BaseSettings):
     evict_after_play: bool = True
     # Drop READY cache entries not in the upcoming prefetch window (long-form friendly).
     evict_off_schedule: bool = True
+    # Save only the wall-clock current and next items, paced by the YouTube budget.
+    paced_save: bool = False
     download_strategy: DownloadStrategyConfig = DownloadStrategyConfig()
 
     model_config = SettingsConfigDict(env_prefix="STREAMTV_CACHE_", case_sensitive=False)

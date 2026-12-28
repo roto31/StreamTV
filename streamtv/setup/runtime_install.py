@@ -13,8 +13,6 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 APP_SUPPORT = Path.home() / "Library" / "Application Support" / "StreamTV"
-TUNARRAM = Path("/Volumes/TunarrRAM")
-
 
 @dataclass
 class WorkdirValidation:
@@ -108,18 +106,12 @@ def install_ytdlp_upgrade_agent() -> dict[str, Any]:
 
 
 def install_tunarr_ram_heal_if_present() -> dict[str, Any]:
-    if not TUNARRAM.is_dir():
-        return {
-            "ok": True,
-            "skipped": True,
-            "detail": "TunarrRAM not mounted — heal agent skipped (universal default)",
-        }
-    cache = TUNARRAM / "streamtv-cache"
-    cache.mkdir(parents=True, exist_ok=True)
-    script = _repo_root() / "scripts" / "install-tunarr-ram-heal-launchagent.sh"
-    result = _run_script(script)
-    result["cache_dir"] = str(cache)
-    return result
+    """RAM-disk heal is retired. Playback cache is the configured SSD directory."""
+    return {
+        "ok": True,
+        "skipped": True,
+        "detail": "TunarrRAM heal retired — SSD cache heal is the cache process",
+    }
 
 
 def summarize_failure(steps: dict[str, Any]) -> str:

@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}Tunarr Remote Streams - StreamTV{% endblock %}
+{% block content %}
+<div class="page">
+    <div class="page-header">
+        <div>
+            <div class="page-title" role="heading" aria-level="1">Tunarr Remote Streams</div>
+            <p class="page-subtitle">StreamTV publishes each scheduled item to Tunarr as a program of its own.</p>
+        </div>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:16px;">
+        <p style="margin-top:0;">Tunarr plays the items and writes the episode guide. Archive files and cached YouTube files are served by the local relay service. Live channel remotes remain available as a rollback mode.</p>
+        <p style="color:var(--text-secondary);margin-bottom:0;">Give Plex the guide URL below. It corrects the IDs of decimal channels such as 2024.2.</p>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:16px;">
+        <p><strong>Channels:</strong> <span id="count">…</span></p>
+        <p><strong>Guide URL for Plex:</strong> <code id="xmltv">…</code></p>
+        <p><strong>Last sync:</strong> <span id="lastSync">…</span></p>
+        <p><strong>Tunarr:</strong> <span id="tunarrState">…</span></p>
+        <label>Filter
+            <input id="filter" type="search" placeholder="number or name" style="margin-left:8px;min-width:220px;">
+        </label>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:16px;overflow:auto;">
+        <table id="channelTable" style="width:100%;border-collapse:collapse;font-size:14px;">
+            <thead>
+                <tr>
+                    <th style="text-align:left;padding:8px;">Ch</th>
+                    <th style="text-align:left;padding:8px;">Name</th>
+                    <th style="text-align:left;padding:8px;">Archive</th>
+                    <th style="text-align:left;padding:8px;">YouTube</th>
+                    <th style="text-align:left;padding:8px;">Via relay</th>
+                    <th style="text-align:left;padding:8px;">Published</th>
+                </tr>
+            </thead>
+            <tbody id="channelBody">
+                <tr><td colspan="6" style="padding:8px;">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:16px;">
+        <h2 style="margin-top:0;">Publish to Tunarr</h2>
+        <p style="color:var(--text-secondary);">Creates one remote program per scheduled item. With nothing selected, every channel is included. Dry-run changes nothing.</p>
+        <label>Tunarr URL
+            <input id="tunarrUrl" type="url" value="http://127.0.0.1:8000" style="margin-left:8px;min-width:260px;">
+        </label>
+        <div style="margin-top:12px;">
+            <button type="button" class="btn btn-outlined" id="dryRunBtn">Dry-run selected / all</button>
+            <button type="button" class="btn btn-primary" id="pushBtn">Publish selected / all</button>
+        </div>
+        <pre id="job" style="margin-top:16px;white-space:pre-wrap;font-size:13px;max-height:360px;overflow:auto;"></pre>
+    </div>
+</div>
+<script nonce="{{ request.state.csp_nonce }}">
+whenDomReady(async function () {
+  const body = document.getElementById('channelBody');
+  const filterEl = document.getElementById('filter');
+  const job = document.getElementById('job');
+  let channels = [];
+
+  function selectedNumbers() {
+    return Array.from(body.querySelectorAll('input.pick:checked')).map(el => el.value);
+  }
+
+  function matches(row, q) {
+    if (!q) return true;
+    const hay = `${row.number} ${row.name} ${row.group}`.toLowerCase();
+    return hay.includes(q);
+  }
+
+  function render() {
+    const q = (filterEl.value || '').trim().toLowerCase();
+    const rows = channels.filter(row => matches(row, q));
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="6" style="padding:8px;">No matching channels.</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(row => `
+      <tr>
+        <td style="padding:8px;"><label><input class="pick" type="checkbox" value="${escapeHtml(row.number)}"> ${escapeHtml(row.number)}</label></td>
+        <td style="padding:8px;">${escapeHtml(row.name)}</td>
+        <td style="padding:8px;">${row.archive_direct || 0}</td>
+        <td style="padding:8px;">${row.youtube || 0}</td>
+        <td style="padding:8px;">${row.via_streamtv || 0}</td>
+        <td style="padding:8px;">${row.published ? 'yes' : 'no'}</td>
+      </tr>
+    `).join('');
+  }
+
+  function escapeHtml(value) {
+    return String(value || '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+
+  async function load() {
+    const inv = await fetch('/api/addons/tunarr-remote/channels').then(r => r.json());
+    const st = await fetch('/api/addons/tunarr-remote/status').then(r => r.json());
+    channels = inv.channels || [];
+    document.getElementById('count').textContent = String(inv.count || 0);
+    document.getElementById('xmltv').textContent = inv.xmltv_url || st.xmltv_url || '';
+    document.getElementById('lastSync').textContent = inv.last_sync || st.last_sync || 'never';
+    const tunarr = st.tunarr || {};
+    document.getElementById('tunarrState').textContent = tunarr.reachable
+      ? `reachable ${tunarr.version || ''} (${tunarr.channel_count || 0} channels, ${tunarr.remote_program_count || 0} remote programs)`
+      : `not reachable at ${tunarr.tunarr_url || 'http://127.0.0.1:8000'}`;
+    render();
+  }
+
+  async function sync(dryRun) {
+    job.textContent = 'Working…';
+    const numbers = selectedNumbers();
+    const payload = {
+      tunarr_url: document.getElementById('tunarrUrl').value,
+      dry_run: dryRun,
+      mode: 'origin',
+      channel_numbers: numbers.length ? numbers : null
+    };
+    const r = await authenticatedFetch('/api/addons/tunarr-remote/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const text = await r.text();
+    try { job.textContent = JSON.stringify(JSON.parse(text), null, 2); }
+    catch { job.textContent = text; }
+    await load();
+  }
+
+  filterEl.oninput = render;
+  document.getElementById('dryRunBtn').onclick = () => sync(true);
+  document.getElementById('pushBtn').onclick = () => sync(false);
+  await load();
+});
+</script>
+{% endblock %}

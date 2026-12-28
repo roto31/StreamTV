@@ -11,8 +11,6 @@ from datetime import datetime
 
 from .youtube_adapter import YouTubeAdapter
 from .archive_org_adapter import ArchiveOrgAdapter
-from .pbs_adapter import PBSAdapter
-from .plex_adapter import PlexAdapter
 from ..config import config
 from ..utils.macos_credentials import (
     get_credentials_from_keychain,
@@ -114,31 +112,8 @@ class StreamManager:
             cookies_file=archive_cookies_file
         ) if config.archive_org.enabled else None
         
-        # PBS adapter - load credentials from Keychain first, then config
-        pbs_username = config.pbs.username
-        pbs_password = config.pbs.password
-        
-        # Try to load from Keychain first (secure storage)
-        pbs_keychain_creds = get_credentials_from_keychain("pbs.org")
-        if pbs_keychain_creds:
-            pbs_username, pbs_password = pbs_keychain_creds
-            logger.info("Loaded PBS credentials from Keychain")
-        elif config.pbs.username and not config.pbs.password:
-            logger.debug("PBS username in config, password should be in Keychain")
-        
-        self.pbs_adapter = PBSAdapter(
-            username=pbs_username,
-            password=pbs_password,
-            use_authentication=config.pbs.use_authentication and (bool(pbs_username and pbs_password) or bool(config.pbs.cookies_file)),
-            cookies_file=config.pbs.cookies_file,
-            use_headless_browser=config.pbs.use_headless_browser
-        ) if config.pbs.enabled else None
-        
-        # Plex adapter
-        self.plex_adapter = PlexAdapter(
-            base_url=config.plex.base_url,
-            token=config.plex.token
-        ) if config.plex.enabled and config.plex.base_url else None
+        # PBS VOD and Plex library streaming are retired. Plex Live TV / EPG
+        # still use config.plex via PlexAPIClient.
     
     def update_archive_org_credentials(self, username: str, password: str):
         """Update Archive.org adapter credentials (e.g., after AppleScript prompt)"""
@@ -156,10 +131,6 @@ class StreamManager:
             return StreamSource.YOUTUBE
         elif self.archive_org_adapter and self.archive_org_adapter.is_valid_url(url):
             return StreamSource.ARCHIVE_ORG
-        elif self.pbs_adapter and self.pbs_adapter.is_valid_url(url):
-            return StreamSource.PBS
-        elif self.plex_adapter and ('plex://' in url or '/library/metadata/' in url):
-            return StreamSource.PLEX
         return StreamSource.UNKNOWN
 
     @staticmethod
@@ -183,6 +154,7 @@ class StreamManager:
         *,
         tune_priority: bool = False,
         force_refresh: bool = False,
+        required_seconds: float = 0.0,
     ) -> str:
         """Get streaming URL for a media URL"""
         
@@ -196,6 +168,7 @@ class StreamManager:
                 url,
                 tune_priority=tune_priority,
                 force_refresh=force_refresh,
+                required_seconds=required_seconds,
             )
             return result
         elif source == StreamSource.ARCHIVE_ORG and self.archive_org_adapter:
@@ -204,13 +177,6 @@ class StreamManager:
                 filename = self.archive_org_adapter.extract_filename(url)
                 result = await self.archive_org_adapter.get_stream_url(identifier, filename)
                 return result
-        elif source == StreamSource.PBS and self.pbs_adapter:
-            # Pass channel name to help PBS adapter select correct stream from window.previews
-            result = await self.pbs_adapter.get_stream_url(url, channel_name=channel_name)
-            return result
-        elif source == StreamSource.PLEX and self.plex_adapter:
-            result = await self.plex_adapter.get_stream_url(url)
-            return result
         
         raise ValueError(f"Unsupported source or URL: {url}")
     
@@ -226,10 +192,6 @@ class StreamManager:
             identifier = self.archive_org_adapter.extract_identifier(url)
             if identifier:
                 return await self.archive_org_adapter.get_item_info(identifier)
-        elif source == StreamSource.PBS and self.pbs_adapter:
-            return await self.pbs_adapter.get_channel_info(url)
-        elif source == StreamSource.PLEX and self.plex_adapter:
-            return await self.plex_adapter.get_media_info(url)
         
         raise ValueError(f"Unsupported source or URL: {url}")
     
@@ -270,25 +232,6 @@ class StreamManager:
                 response.raise_for_status()
                 async for chunk in response.aiter_bytes(chunk_size=config.streaming.chunk_size):
                     yield chunk
-        # For PBS, use authenticated client if available
-        elif source == StreamSource.PBS and self.pbs_adapter:
-            # Use authenticated session for PBS streams (even if authentication is not explicitly enabled,
-            # we still use the PBS adapter's client which may have cookies loaded)
-            if self.pbs_adapter.use_authentication or '.lls.pbs.org' in stream_url.lower():
-                # For PBS streams, especially DRM-protected ones, use authenticated client
-                async for chunk in self.pbs_adapter.stream_chunked(stream_url):
-                    yield chunk
-            else:
-                # Fallback to standard streaming if no authentication needed
-                async with httpx.AsyncClient(timeout=config.streaming.timeout, follow_redirects=True) as client:
-                    async with client.stream('GET', stream_url, headers=headers) as response:
-                        response.raise_for_status()
-                        async for chunk in response.aiter_bytes(chunk_size=config.streaming.chunk_size):
-                            yield chunk
-        # For Plex, use Plex adapter
-        elif source == StreamSource.PLEX and self.plex_adapter:
-            async for chunk in self.plex_adapter.stream_chunked(stream_url, start, end):
-                yield chunk
         else:
             # Standard streaming for other sources (YouTube, etc.)
             # NOTE: httpx streams directly in memory, no files are written to disk

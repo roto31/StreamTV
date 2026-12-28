@@ -10,6 +10,7 @@ It:
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -18,13 +19,42 @@ from sqlalchemy.orm import Session
 from ..config import config
 from ..database.models import CachedMedia, CacheStatus, MediaItem, StreamSource
 from ..utils.clock import utc_now_naive
+from ..utils.mp4_layout import read_media_start_offset, read_mp4_head_layout
 from .cache_manager import CacheManager
 from .archive_org_downloader import ArchiveOrgDownloader
 from .archive_org_http_downloader import ArchiveOrgHttpDownloader
 from .youtube_downloader import YouTubeDownloader
-from .volume_guard import can_start_download, cache_volume_pressure, download_dispatch_limit
+from .volume_guard import (
+    cache_volume_pressure,
+    can_start_download,
+    download_dispatch_limit,
+    priority_download_dispatch_limit,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _archive_source_url(media_item: MediaItem) -> str:
+    """Byte-source URL for an Archive item: the verified derivative when one is
+    pinned (STREAMTV_ARCHIVE_DERIVATIVE), else the canonical url. Identity when off."""
+    if media_item.source != StreamSource.ARCHIVE_ORG:
+        return media_item.url
+    from ..utils import archive_derivative
+
+    return archive_derivative.resolve(media_item.url, getattr(media_item, "source_id", None))
+
+# Boundary-prime downloads may exceed the prefetch cap by this many slots so the
+# next items on a tuned channel start early without being gated on-air.
+BOUNDARY_PRIME_EXTRA_SLOTS = 2
+
+
+@dataclass(frozen=True)
+class RingHead:
+    """Finished Archive ring partial FFmpeg can open locally, then continue from origin."""
+
+    path: Path
+    origin_url: str
+    size: int
 
 
 class DownloadQueue:
@@ -65,6 +95,11 @@ class DownloadQueue:
         self._task: asyncio.Task | None = None
         self._poll_interval = config.cache.queue_poll_interval_seconds
         self._in_flight: set[str] = set()
+        # source_ids of items a live channel is waiting on; prefetch yields to them.
+        self._on_air: set[str] = set()
+        self._ring_pending: set[str] = set()
+        self._ring_heads: dict[str, RingHead] = {}
+        self._ring_unplayable: set[str] = set()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -112,11 +147,13 @@ class DownloadQueue:
     async def enqueue(self, media_item: MediaItem) -> None:
         """Queue a media item for background download (idempotent)."""
         from streamtv.cache.playback_mode import (
+            paced_save_enabled,
             source_downloads_enabled,
             youtube_full_cache_enabled,
         )
 
-        if not source_downloads_enabled(media_item.source):
+        paced_youtube = paced_save_enabled() and media_item.source == StreamSource.YOUTUBE
+        if not source_downloads_enabled(media_item.source) and not paced_youtube:
             return
         self.cache_manager.queue_for_download(media_item)
         # Boundary/idle prefetch re-enqueue renews accessed_at so READY
@@ -147,14 +184,82 @@ class DownloadQueue:
         if source_id in self._in_flight:
             return
         self._in_flight.add(source_id)
+        self._ring_pending.add(source_id)
 
         async def _run() -> None:
             try:
                 await self._download_ring_buffer_one(source_id, media_item, max_bytes)
             finally:
                 self._in_flight.discard(source_id)
+                self._ring_pending.discard(source_id)
 
         asyncio.create_task(_run())
+
+    def ring_head_pending(self, source_id: str) -> bool:
+        """True while a ring-buffer (warm head) download for ``source_id`` runs."""
+        return source_id in self._ring_pending
+
+    def ring_head(self, source_id: str) -> Optional[RingHead]:
+        """Finished, locally playable ring head for ``source_id`` (None if gone)."""
+        head = self._ring_heads.get(source_id)
+        if head is None:
+            return None
+        try:
+            size = head.path.stat().st_size
+        except OSError:
+            size = 0
+        if size < head.size:
+            self._ring_heads.pop(source_id, None)
+            return None
+        return head
+
+    def ring_warm_settled(self, source_id: str) -> bool:
+        """Ring finished: either a playable head or known not to open locally."""
+        return source_id in self._ring_unplayable or self.ring_head(source_id) is not None
+
+    def ring_head_for_path(self, path: Path) -> Optional[RingHead]:
+        """Ring head whose .part file is ``path`` (cache file route lookup)."""
+        target = path.resolve()
+        for source_id, head in list(self._ring_heads.items()):
+            if head.path.resolve() == target:
+                return self.ring_head(source_id)
+        return None
+
+    def _record_ring_head(self, source_id: str, media_item: MediaItem, part_path: Path) -> None:
+        """Register ``part_path`` only when its bytes can open without the origin."""
+        self._ring_heads.pop(source_id, None)
+        layout = read_mp4_head_layout(part_path)
+        size = part_path.stat().st_size
+        if layout is None or layout.faststart is False:
+            logger.info(
+                "Ring head not locally playable (moov at tail or unknown): %s", source_id
+            )
+            self._ring_unplayable.add(source_id)
+            return
+        if layout.faststart and size < layout.moov_end:
+            logger.info(
+                "Ring head stops inside moov (%d < %d bytes): %s",
+                size,
+                layout.moov_end,
+                source_id,
+            )
+            self._ring_unplayable.add(source_id)
+            return
+        media_start = read_media_start_offset(part_path, layout)
+        if media_start is not None and media_start >= size:
+            logger.info(
+                "Ring head ends before first A/V sample (%d >= %d bytes; "
+                "audio/video not interleaved): %s",
+                media_start,
+                size,
+                source_id,
+            )
+            self._ring_unplayable.add(source_id)
+            return
+        self._ring_unplayable.discard(source_id)
+        self._ring_heads[source_id] = RingHead(
+            path=part_path, origin_url=_archive_source_url(media_item), size=size
+        )
 
     async def _download_ring_buffer_one(
         self, source_id: str, media_item: MediaItem, max_bytes: int
@@ -181,7 +286,7 @@ class DownloadQueue:
                 downloader = self._archive_dl
                 if downloader:
                     part_path = await downloader.download_ring_buffer(
-                        media_item.url,
+                        _archive_source_url(media_item),
                         max_bytes,
                         config.cache.download_strategy.format_preference,
                     )
@@ -189,11 +294,59 @@ class DownloadQueue:
             logger.warning(f"Ring buffer failed for {source_id}: {exc}")
 
         if not part_path or not part_path.exists():
+            self._ring_heads.pop(source_id, None)
             self.cache_manager.release_ring_buffer(source_id)
+            return
+        self._record_ring_head(source_id, media_item, part_path)
+
+    def discard_ring(self, source_id: str) -> None:
+        """Forget and delete a ring head (derivative fallback): next play re-buffers."""
+        self._ring_heads.pop(source_id, None)
+        self._ring_unplayable.discard(source_id)
+        self.cache_manager.release_ring_buffer(source_id)
+
+    def mark_on_air(self, source_id: str) -> None:
+        self._on_air.add(source_id)
+
+    def clear_on_air(self, source_id: str) -> None:
+        self._on_air.discard(source_id)
+
+    def _on_air_can_start(self) -> bool:
+        """On-air gate: ignores prefetch concurrency, still honors volume pressure."""
+        from streamtv.cache.playback_mode import youtube_full_cache_enabled
+
+        used_pct, free_bytes = cache_volume_pressure(config.cache.cache_directory)
+        limit = priority_download_dispatch_limit(
+            configured_max=config.cache.download_strategy.max_concurrent_downloads,
+            youtube_full_cache=youtube_full_cache_enabled(),
+            used_pct=used_pct,
+            free_bytes=free_bytes,
+        )
+        return limit > 0
+
+    def _boundary_prime_can_start(self) -> bool:
+        """Boundary-prime gate: honors volume pressure, ignores on-air starvation.
+
+        Allows a small overshoot of the prefetch cap and never marks the item
+        on-air, so it does not stall other channels' prefetch.
+        """
+        from streamtv.cache.playback_mode import youtube_full_cache_enabled
+
+        used_pct, free_bytes = cache_volume_pressure(config.cache.cache_directory)
+        limit = priority_download_dispatch_limit(
+            configured_max=config.cache.download_strategy.max_concurrent_downloads,
+            youtube_full_cache=youtube_full_cache_enabled(),
+            used_pct=used_pct,
+            free_bytes=free_bytes,
+        )
+        return limit > 0 and len(self._in_flight) < limit + BOUNDARY_PRIME_EXTRA_SLOTS
 
     def _prefetch_can_start(self) -> bool:
         from streamtv.cache.playback_mode import youtube_full_cache_enabled
 
+        # On-air downloads get the bandwidth: do not start new prefetch meanwhile.
+        if self._on_air:
+            return False
         used_pct, free_bytes = cache_volume_pressure(config.cache.cache_directory)
         return can_start_download(
             in_flight_count=len(self._in_flight),
@@ -206,6 +359,8 @@ class DownloadQueue:
     def _prefetch_slot_count(self) -> int:
         from streamtv.cache.playback_mode import youtube_full_cache_enabled
 
+        if self._on_air:
+            return 0
         used_pct, free_bytes = cache_volume_pressure(config.cache.cache_directory)
         limit = download_dispatch_limit(
             configured_max=config.cache.download_strategy.max_concurrent_downloads,
@@ -215,29 +370,76 @@ class DownloadQueue:
         )
         return max(0, limit - len(self._in_flight))
 
-    async def ensure_download_started(self, media_item: MediaItem) -> None:
-        """Queue and kick off a background download without blocking the caller."""
-        from streamtv.cache.playback_mode import source_downloads_enabled
+    def _priority_slot_count(self) -> int:
+        from streamtv.cache.playback_mode import youtube_full_cache_enabled
 
-        if not source_downloads_enabled(media_item.source):
+        used_pct, free_bytes = cache_volume_pressure(config.cache.cache_directory)
+        limit = priority_download_dispatch_limit(
+            configured_max=config.cache.download_strategy.max_concurrent_downloads,
+            youtube_full_cache=youtube_full_cache_enabled(),
+            used_pct=used_pct,
+            free_bytes=free_bytes,
+        )
+        if limit <= 0:
+            return 0
+        return max(0, limit + BOUNDARY_PRIME_EXTRA_SLOTS - len(self._in_flight))
+
+    async def ensure_download_started(
+        self,
+        media_item: MediaItem,
+        *,
+        on_air: bool = False,
+        boundary_prime: bool = False,
+    ) -> None:
+        """Queue and kick off a background download without blocking the caller.
+
+        ``on_air`` marks the item a live channel is waiting on: it skips the
+        prefetch concurrency gate and makes prefetch yield until it finishes. ``boundary_prime`` marks an upcoming
+        item on a tuned channel: it may exceed the prefetch cap slightly and is
+        not gated by on-air downloads, but it never blocks other prefetch.
+        """
+        from streamtv.cache.playback_mode import paced_save_enabled, source_downloads_enabled
+
+        paced_youtube = paced_save_enabled() and media_item.source == StreamSource.YOUTUBE
+        if not source_downloads_enabled(media_item.source) and not paced_youtube:
+            return
+        source_id = media_item.source_id
+        if isinstance(self.cache_manager.get_cached_path(source_id), (str, Path)):
             return
         await self.enqueue(media_item)
-        source_id = media_item.source_id
         if source_id in self._in_flight:
             return
-        if not self._prefetch_can_start():
+        if on_air:
+            can_start = self._on_air_can_start()
+        elif boundary_prime:
+            can_start = self._boundary_prime_can_start()
+        else:
+            can_start = self._prefetch_can_start()
+        if not can_start:
             logger.info(
                 "DownloadQueue: defer prefetch %s (volume or concurrency)",
                 source_id,
             )
             return
+        if self.cache_manager.over_cap():
+            self.cache_manager.evict_unpinned_ready()
+        if self.cache_manager.over_cap():
+            logger.info(
+                "DownloadQueue: defer save %s (cache at %.1f GB cap)",
+                source_id,
+                config.cache.max_size_gb,
+            )
+            return
         self._in_flight.add(source_id)
+        if on_air:
+            self.mark_on_air(source_id)
 
         async def _run() -> None:
             try:
                 await self._download_one(source_id, media_item)
             finally:
                 self._in_flight.discard(source_id)
+                self.clear_on_air(source_id)
 
         asyncio.create_task(_run())
 
@@ -258,7 +460,7 @@ class DownloadQueue:
                 db.commit()
         finally:
             db.close()
-        await self.ensure_download_started(media_item)
+        await self.ensure_download_started(media_item, boundary_prime=True)
 
     # ------------------------------------------------------------------
     # Internal loop
@@ -287,19 +489,33 @@ class DownloadQueue:
         if not background_downloads_enabled() and not youtube_full_cache_enabled():
             return
         slots = self._prefetch_slot_count()
+        priority_only = False
         if slots <= 0:
+            slots = self._priority_slot_count()
+            priority_only = slots > 0
+        if slots <= 0:
+            return
+        pinned: set[str] = set()
+        getter = getattr(self.cache_manager, "pinned_source_ids", None)
+        if callable(getter):
+            pinned = set(getter() or [])
+        if priority_only and not pinned:
             return
         db = self.db_session_factory()
         try:
-            queued = (
+            queued_q = (
                 db.query(CachedMedia)
                 .filter(CachedMedia.status == CacheStatus.QUEUED)
                 .filter(
                     (CachedMedia.error_message.is_(None))
                     | (CachedMedia.error_message != "ring_buffer")
                 )
-                .order_by(CachedMedia.created_at.asc())
-                .limit(slots)
+            )
+            if priority_only:
+                queued_q = queued_q.filter(CachedMedia.source_id.in_(list(pinned)))
+            queued = (
+                queued_q.order_by(CachedMedia.created_at.asc())
+                .limit(max(slots * 8, 32))
                 .all()
             )
             if not queued:
@@ -322,12 +538,20 @@ class DownloadQueue:
         finally:
             db.close()
 
+        if priority_only:
+            items = [pair for pair in items if pair[0] in pinned]
+        items.sort(key=lambda pair: (0 if pair[0] in pinned else 1))
+        items = items[:slots]
+
         # Dispatch downloads (concurrently up to volume/concurrency slots)
         tasks = []
         for source_id, media_item in items:
             if media_item is None or source_id in self._in_flight:
                 continue
-            if not self._prefetch_can_start():
+            if priority_only:
+                if not self._boundary_prime_can_start():
+                    break
+            elif not self._prefetch_can_start():
                 break
             self._in_flight.add(source_id)
             tasks.append(self._download_one_tracked(source_id, media_item))
@@ -379,13 +603,14 @@ class DownloadQueue:
                     logger.error(error)
                 else:
                     result = await downloader.download_item(
-                        media_item.url,
+                        _archive_source_url(media_item),
                         config.cache.download_strategy.format_preference,
                     )
             elif media_item.source == StreamSource.YOUTUBE:
                 result = await self._youtube_dl.download_video(
                     media_item.url,
                     config.cache.download_strategy.format_preference,
+                    on_air=source_id in self._on_air,
                 )
             else:
                 error = f"Unsupported source for caching: {media_item.source}"
@@ -453,12 +678,12 @@ class DownloadQueue:
 
             adapter = StreamManager().archive_org_adapter
             identifier = (
-                adapter.extract_identifier(media_item.url)
+                adapter.extract_identifier(_archive_source_url(media_item))
                 if adapter
                 else None
             )
             filename = (
-                adapter.extract_filename(media_item.url) if adapter else None
+                adapter.extract_filename(_archive_source_url(media_item)) if adapter else None
             )
             base = (
                 self.cache_manager.cache_dir

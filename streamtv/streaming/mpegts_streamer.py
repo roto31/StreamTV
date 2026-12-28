@@ -21,11 +21,16 @@ from streamtv.ffmpeg.constants import (
     BSF_H264_MP4TOANNEXB,
     FFLAGS_NETWORK_STREAMING,
     INPUT_FLAG_REALTIME,
+    VF_SCALE_PAD_720,
+    X264_TUNE_UPSCALE_720,
 )
 from streamtv.scheduling.parser import ScheduleParser
 from streamtv.scheduling.engine import ScheduleEngine
-from streamtv.utils import archive_probe_cache
+from streamtv.utils import archive_derivative, archive_probe_cache, scale_720
+from streamtv.utils.resolve_failure import note_resolve_failure
+from streamtv.streaming.loop_lag import loop_lag_monitor, stall_rate_inputs
 from sqlalchemy.orm import Session
+
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +108,10 @@ ARCHIVE_MIN_YIELD_ELAPSED_SEC = 15.0
 # enough that a slow Archive open is not the window.
 ARCHIVE_RECENT_WINDOW_SEC = 20.0
 ARCHIVE_RECENT_MIN_ELAPSED_SEC = 45.0
-# A 5s read timeout often starts with silence ≈ 0. Do not treat that tick as an
-# EOF hang — a chunk just arrived and reset the timer (Bundys killed at 0.0s,
-# then -ss resume restarted playback).
-ARCHIVE_RECENT_MIN_SILENCE_SEC = 15.0
+# Mini-Dev: do NOT gate recent-window under-rate on silence. A CDN trickle
+# (one ~8KiB chunk every few seconds) resets consecutive silence forever and
+# would never abort. Silence≈0 after a drip is expected; under-rate over the
+# recent window is the signal. Stall handoff advances (no -ss resume loop).
 
 
 def recent_yield_bytes(
@@ -138,9 +143,14 @@ def midstream_stall_decision(
     STREAMTV_FFMPEG_STALL_SEC of consecutive silence.
 
     A trickle (one chunk every few seconds) resets consecutive silence forever.
-    Abort that under-rate copy path so the caller can restart the input.
-    Lifetime average misses an EOF hang after a healthy episode; the recent
-    window catches that.
+    Abort that under-rate copy path (lifetime or recent-window) so the caller
+    can advance. Lifetime average misses an EOF hang after a healthy episode;
+    the recent window catches that even when silence_sec is 0 on yield.
+
+    Soft recent dips just under the floor while lifetime stays healthy must NOT
+    abort — that false-fired on Mini soak and cascaded multi-minute keepalive
+    gaps. Hard abort the recent window only for a true drip (<< floor) or when
+    lifetime is also sick.
     """
     if (
         not overlay_active
@@ -148,15 +158,23 @@ def midstream_stall_decision(
         and bytes_yielded / elapsed_sec < ARCHIVE_MIN_YIELD_BPS
     ):
         return "abort"
+    # Recent-window under-rate (incl. silence=0 on yield): catches EOF trickle
+    # that keeps resetting the consecutive-silence timer.
     if (
         not overlay_active
         and recent_bytes is not None
         and recent_window_sec > 0
-        and silence_sec >= ARCHIVE_RECENT_MIN_SILENCE_SEC
         and elapsed_sec >= ARCHIVE_RECENT_MIN_ELAPSED_SEC
-        and recent_bytes / recent_window_sec < ARCHIVE_MIN_YIELD_BPS
     ):
-        return "abort"
+        recent_bps = recent_bytes / recent_window_sec
+        if recent_bps < ARCHIVE_MIN_YIELD_BPS:
+            lifetime_bps = bytes_yielded / max(elapsed_sec, 0.001)
+            # True drip / EOF hang, or overall sick stream.
+            if (
+                recent_bps < ARCHIVE_MIN_YIELD_BPS * 0.25
+                or lifetime_bps < ARCHIVE_MIN_YIELD_BPS * 2.0
+            ):
+                return "abort"
     if silence_sec >= stall_limit_sec:
         return "abort"
     if overlay_active and bytes_yielded > 0:
@@ -213,11 +231,11 @@ def youtube_expiry_reresolve_budget(duration_seconds: Optional[int]) -> int:
     single mid-stream 403 ended the item and continuous playout restarted it
     from t=0. Floor at 4; scale by TTL for long items.
     """
-    from ..ffmpeg.constants import YOUTUBE_URL_TTL_VOD_SECONDS
+    from ..ffmpeg.constants import YOUTUBE_REFRESH_BUDGET_SECONDS
 
     if not duration_seconds or duration_seconds <= 0:
         return 4
-    return max(4, duration_seconds // YOUTUBE_URL_TTL_VOD_SECONDS)
+    return max(4, duration_seconds // YOUTUBE_REFRESH_BUDGET_SECONDS)
 
 
 class MPEGTSStreamer:
@@ -464,7 +482,7 @@ class MPEGTSStreamer:
         
         return schedule_items
     
-    async def _stream_single_item(
+    def _stream_single_item(
         self,
         media_item: MediaItem,
         channel_number: str,
@@ -472,8 +490,116 @@ class MPEGTSStreamer:
         *,
         tune_priority: bool = False,
         archive_tune_seek_seconds: float = 0.0,
+        allow_youtube_cdn_fallback: bool = False,
+        tune_seek_seconds: float = 0.0,
     ) -> AsyncIterator[bytes]:
-        """Stream a single media item as MPEG-TS"""
+        """Stream a single media item as MPEG-TS.
+
+        Mini-Dev (STREAMTV_ARCHIVE_DERIVATIVE): with the flag off, or when no verified
+        derivative applies, this returns the untouched core generator, so the
+        playback path is identical to before. Otherwise the verified faststart
+        derivative is streamed with a one-way fallback to the original.
+        """
+        kwargs = dict(
+            tune_priority=tune_priority,
+            archive_tune_seek_seconds=archive_tune_seek_seconds,
+            allow_youtube_cdn_fallback=allow_youtube_cdn_fallback,
+            tune_seek_seconds=tune_seek_seconds,
+        )
+        view = archive_derivative.playback_view(media_item)
+        if view is None:
+            return self._stream_single_item_core(
+                media_item, channel_number, allow_direct_archive, **kwargs
+            )
+        return self._stream_item_derivative(
+            media_item, view, channel_number, allow_direct_archive, **kwargs
+        )
+
+    async def _stream_item_derivative(
+        self,
+        media_item: MediaItem,
+        view: "archive_derivative.PlaybackView",
+        channel_number: str,
+        allow_direct_archive: bool,
+        **kwargs: Any,
+    ) -> AsyncIterator[bytes]:
+        """Stream the verified derivative; fall back to the original, never mid-item.
+
+        * Failure or no bytes before the first chunk: pin the original, drop the
+          derivative ring head, and stream the original (no output was sent, so
+          there is no splice). Exceptions are persisted as a failed decision;
+          a silent empty run is persisted only after repeated empties.
+        * Failure after bytes were sent: persist the failure and re-raise so the
+          existing stall/handoff logic runs; the next play uses the original.
+        """
+        original_url = media_item.url
+        sent = False
+        failure: Optional[BaseException] = None
+        try:
+            try:
+                async for chunk in self._stream_single_item_core(
+                    view, channel_number, allow_direct_archive, **kwargs
+                ):
+                    sent = True
+                    yield chunk
+            except Exception as exc:
+                failure = exc
+            if sent:
+                if failure is not None:
+                    archive_derivative.fall_back_to_original(original_url)
+                    logger.warning(
+                        "Derivative failed mid-item for %s (%s); next play uses the original",
+                        media_item.title[:60],
+                        failure,
+                    )
+                    raise failure
+                archive_derivative.clear_empty(original_url)
+                return
+            if failure is not None or archive_derivative.note_empty(original_url) >= (
+                archive_derivative.EMPTY_RUNS_BEFORE_FAILED
+            ):
+                archive_derivative.fall_back_to_original(original_url)
+            else:
+                archive_derivative.fall_back_once(original_url)
+            logger.warning(
+                "Derivative produced no output for %s (%s); falling back to the original",
+                media_item.title[:60],
+                failure or "empty",
+            )
+            await self._discard_derivative_ring(media_item)
+            async for chunk in self._stream_single_item_core(
+                media_item, channel_number, allow_direct_archive, **kwargs
+            ):
+                yield chunk
+        finally:
+            archive_derivative.release(original_url)
+
+    async def _discard_derivative_ring(self, media_item: MediaItem) -> None:
+        """Drop the derivative's ring head so the original is not served derivative bytes."""
+        try:
+            from ..cache import get_runtime
+
+            cache_manager, download_queue = get_runtime()
+            source_id = getattr(media_item, "source_id", None)
+            if download_queue is not None and source_id:
+                download_queue.discard_ring(source_id)
+            elif cache_manager is not None and source_id:
+                cache_manager.release_ring_buffer(source_id)
+        except Exception as exc:  # noqa: BLE001 - fallback must not fail on cleanup
+            logger.debug("Derivative ring discard failed: %s", exc)
+
+    async def _stream_single_item_core(
+        self,
+        media_item: MediaItem,
+        channel_number: str,
+        allow_direct_archive: bool = False,
+        *,
+        tune_priority: bool = False,
+        archive_tune_seek_seconds: float = 0.0,
+        allow_youtube_cdn_fallback: bool = False,
+        tune_seek_seconds: float = 0.0,
+    ) -> AsyncIterator[bytes]:
+        """Stream a single media item as MPEG-TS (original implementation)"""
         # Skip placeholder URLs
         if 'PLACEHOLDER' in media_item.url.upper():
             logger.warning(f"Skipping placeholder URL for {media_item.title}")
@@ -532,7 +658,9 @@ class MPEGTSStreamer:
                         )
                         try:
                             stream_url = await cache_first.get_stream_url(
-                                media_item, tune_priority=tune_priority
+                                media_item,
+                                tune_priority=tune_priority,
+                                allow_youtube_cdn_fallback=allow_youtube_cdn_fallback,
                             )
                         except Exception as cache_exc:
                             from .cache_first_stream_manager import CacheNotReadyError
@@ -588,10 +716,12 @@ class MPEGTSStreamer:
                         source=media_item.source,
                         channel_name=channel_name,
                         tune_priority=tune_priority,
+                        required_seconds=float(media_item.duration or 0),
                     )
             
             if not stream_url:
                 logger.warning(f"Could not get stream URL for {media_item.title}, skipping")
+                note_resolve_failure(channel_number, media_item.title)
                 return
             
             if isinstance(stream_url, tuple):
@@ -651,6 +781,33 @@ class MPEGTSStreamer:
                 playback_url[0] if isinstance(playback_url, tuple) else playback_url
             )
             input_codec_info = await self._detect_input_codec(probe_url)
+            geometry_url = next(
+                (
+                    u
+                    for u in (getattr(media_item, "url", None), probe_url)
+                    if isinstance(u, str)
+                    and archive_probe_cache.archive_item_key(u) is not None
+                ),
+                None,
+            )
+            if (
+                scale_720.enabled()
+                and geometry_url is not None
+                and scale_720.geometry_from_info(input_codec_info) is None
+            ):
+                # Same URL/sidecar the hold pick uses, so program and hold SPS agree.
+                # Verified derivatives: metadata geometry avoids a live ffprobe.
+                geometry = None
+                original_url = getattr(media_item, "derivative_original_url", None)
+                if original_url:
+                    geometry = archive_derivative.program_geometry(original_url)
+                if geometry is None:
+                    geometry = await asyncio.to_thread(
+                        archive_probe_cache.ensure_video_geometry, geometry_url
+                    )
+                if geometry is not None:
+                    input_codec_info = dict(input_codec_info)
+                    input_codec_info["width"], input_codec_info["height"] = geometry
             
             # Check for cancellation again after codec detection (may take time)
             try:
@@ -671,6 +828,7 @@ class MPEGTSStreamer:
                     channel_name=channel_name,
                     tune_priority=tune_priority,
                     archive_tune_seek_seconds=archive_tune_seek_seconds,
+                    tune_seek_seconds=tune_seek_seconds,
                 ):
                     yield chunk
             except OverlayNoBytesError as overlay_exc:
@@ -694,6 +852,7 @@ class MPEGTSStreamer:
                         channel_name=channel_name,
                         tune_priority=tune_priority,
                         archive_tune_seek_seconds=archive_tune_seek_seconds,
+                        tune_seek_seconds=tune_seek_seconds,
                     ):
                         yield chunk
                 finally:
@@ -844,6 +1003,10 @@ class MPEGTSStreamer:
                 if codec_info["video_codec"] is None:
                     codec_info["video_codec"] = codec_name
                     codec_info["can_copy_video"] = codec_name in ["h264", "avc"]
+                    # Geometry feeds the Mini 720p upscale decision and hold pick.
+                    if stream.get("width") and stream.get("height"):
+                        codec_info["width"] = int(stream["width"])
+                        codec_info["height"] = int(stream["height"])
                     if codec_name in ["h264", "avc"]:
                         container = codec_info["container_format"] or ""
                         if any(
@@ -1003,7 +1166,9 @@ class MPEGTSStreamer:
         is_http = probe_url.startswith("http")
 
         # Derivative .ia.mp4 is not reliable for stream-copy remux — force transcode.
-        if ".ia.mp4" in probe_url.lower():
+        if ".ia.mp4" in probe_url.lower() and not archive_derivative.is_verified_ref(
+            probe_url
+        ):
             logger.info(
                 "Derivative .ia.mp4 detected — forcing H.264/AAC transcode (no stream copy)"
             )
@@ -1206,6 +1371,7 @@ class MPEGTSStreamer:
         channel_name: Optional[str],
         tune_priority: bool,
         archive_tune_seek_seconds: float = 0.0,
+        tune_seek_seconds: float = 0.0,
     ) -> AsyncIterator[bytes]:
         """Transcode one item, refreshing signed YouTube URLs on each expiry."""
         from ..database.models import StreamSource as _ModelSS
@@ -1216,6 +1382,7 @@ class MPEGTSStreamer:
                 codec_info,
                 source=item_source,
                 archive_tune_seek_seconds=archive_tune_seek_seconds,
+                tune_seek_seconds=tune_seek_seconds,
             ):
                 yield chunk
             return
@@ -1224,7 +1391,9 @@ class MPEGTSStreamer:
 
         budget = youtube_expiry_reresolve_budget(media_item.duration)
         current_url = playback_url
-        resume_at = 0.0
+        # Wall-clock join: the first FFmpeg starts at the clock offset, and a
+        # signed-URL refresh resumes from there plus what this item already sent.
+        resume_at = max(0.0, float(tune_seek_seconds))
         item_duration = int(media_item.duration or 0)
         for attempt in range(budget + 1):
             attempt_start = time.monotonic()
@@ -1235,6 +1404,7 @@ class MPEGTSStreamer:
                     source=item_source,
                     archive_tune_seek_seconds=0.0,
                     youtube_resume_seek_seconds=resume_at,
+                    tune_seek_seconds=tune_seek_seconds,
                 ):
                     yield chunk
                 return
@@ -1274,6 +1444,7 @@ class MPEGTSStreamer:
         *,
         archive_tune_seek_seconds: float = 0.0,
         youtube_resume_seek_seconds: float = 0.0,
+        tune_seek_seconds: float = 0.0,
     ) -> AsyncIterator[bytes]:
         """Transcode a video stream to MPEG-TS using FFmpeg.
 
@@ -1296,6 +1467,7 @@ class MPEGTSStreamer:
             source=source,
             archive_tune_seek_seconds=archive_tune_seek_seconds,
             youtube_resume_seek_seconds=youtube_resume_seek_seconds,
+            tune_seek_seconds=tune_seek_seconds,
         )
         overlay_active = "-filter_complex" in ffmpeg_cmd and any(
             "overlay" in str(part) for part in ffmpeg_cmd
@@ -1308,14 +1480,17 @@ class MPEGTSStreamer:
         process = None
         stderr_task = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *ffmpeg_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # Phase 3: own process group so killing one channel's FFmpeg
-                # does not signal siblings sharing the uvicorn process group.
-                start_new_session=True,
-            )
+            from streamtv.streaming.cold_open import open_ffmpeg_start_slot
+
+            async with open_ffmpeg_start_slot():
+                process = await asyncio.create_subprocess_exec(
+                    *ffmpeg_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    # Phase 3: own process group so killing one channel's FFmpeg
+                    # does not signal siblings sharing the uvicorn process group.
+                    start_new_session=True,
+                )
             
             
             # Check for cancellation immediately after creating subprocess (catch late cancellations)
@@ -1344,8 +1519,19 @@ class MPEGTSStreamer:
                         line = await process.stderr.readline()
                         if not line:
                             break
-                        line_str = line.decode().strip()
+                        line_str = line.decode(errors="replace").strip()
+                        # Progress lines are huge and often contain "error"
+                        # (e.g. tls IO error glued to frame=). Logging them
+                        # blocks the event loop and freezes every held tuner.
+                        if line_str.startswith("frame=") or (
+                            "fps=" in line_str and "bitrate=" in line_str
+                        ):
+                            continue
+                        if len(line_str) > 400:
+                            line_str = line_str[:400]
                         stderr_lines.append(line_str)
+                        if len(stderr_lines) > 40:
+                            del stderr_lines[:-20]
 
                         # RC-7: YouTube signed URL expiry — surface for re-resolve
                         if (
@@ -1456,11 +1642,11 @@ class MPEGTSStreamer:
             subsequent_timeout = 5.0  # Increased timeout for subsequent chunks to handle network issues
             # Mid-stream stall: Archive.org FFmpeg can hang at 0% CPU with no stdout while still
             # alive; unlimited TimeoutError continue → HDHomeRun keepalive-only → Plex guide.
-            # Lesson 41 / STREAMTV_FFMPEG_STALL_SEC (default 90s after first chunk).
+            # Lesson 41 / STREAMTV_FFMPEG_STALL_SEC (default 25s after first chunk; soak hang gate).
             try:
-                stall_limit_sec = float(os.environ.get("STREAMTV_FFMPEG_STALL_SEC", "90"))
+                stall_limit_sec = float(os.environ.get("STREAMTV_FFMPEG_STALL_SEC", "25"))
             except ValueError:
-                stall_limit_sec = 90.0
+                stall_limit_sec = 25.0
             stall_limit_sec = max(15.0, stall_limit_sec)
             stall_silence_started: Optional[float] = None
             bytes_yielded = 0
@@ -1480,7 +1666,11 @@ class MPEGTSStreamer:
                     now=time.monotonic(),
                     window_sec=ARCHIVE_RECENT_WINDOW_SEC,
                 )
-            
+
+            # A paused event loop (e.g. XMLTV build) starves every stream's reads at
+            # once; ignore under-rate/silence trips while that pause is in the window.
+            loop_lag_monitor.ensure_started()
+
             while True:
                 try:
                     if not first_chunk_received:
@@ -1521,7 +1711,13 @@ class MPEGTSStreamer:
                     bytes_yielded += len(chunk)
                     _note_yield(len(chunk))
                     elapsed_yield = time.monotonic() - yield_started
-                    recent_bytes = _recent_now()
+                    elapsed_yield, recent_bytes = stall_rate_inputs(
+                        loop_lag_monitor.paused_within(
+                            time.monotonic(), ARCHIVE_RECENT_WINDOW_SEC
+                        ),
+                        elapsed_yield,
+                        _recent_now(),
+                    )
                     if midstream_stall_decision(
                         overlay_active=overlay_active,
                         silence_sec=0.0,
@@ -1609,6 +1805,12 @@ class MPEGTSStreamer:
                             raise RuntimeError(f"FFmpeg fatal demuxing error: {error_msg}")
                         # Process still running but no data — accumulate silence; do not wait forever
                         now = time.monotonic()
+                        loop_paused = loop_lag_monitor.paused_within(
+                            now, ARCHIVE_RECENT_WINDOW_SEC
+                        )
+                        if loop_paused:
+                            # Silence measured across a frozen loop is not FFmpeg's.
+                            stall_silence_started = now
                         first_silence_event = stall_silence_started is None
                         if first_silence_event:
                             stall_silence_started = now
@@ -1616,6 +1818,13 @@ class MPEGTSStreamer:
                         elapsed = (
                             (now - yield_started) if yield_started is not None else 0.0
                         )
+                        elapsed, _recent_ignored = stall_rate_inputs(
+                            loop_paused, elapsed, _recent_now()
+                        )
+                        # Consecutive-silence path: wait for stall_limit_sec.
+                        # Recent-window under-rate belongs on the yield path
+                        # (trickle with silence_sec=0); applying it here aborts
+                        # healthy Archive seeks after a few read timeouts.
                         stall_action = midstream_stall_decision(
                             overlay_active=overlay_active,
                             silence_sec=silence,
@@ -1623,8 +1832,8 @@ class MPEGTSStreamer:
                             bytes_yielded=bytes_yielded,
                             first_silence_event=first_silence_event,
                             elapsed_sec=elapsed,
-                            recent_bytes=_recent_now(),
-                            recent_window_sec=ARCHIVE_RECENT_WINDOW_SEC,
+                            recent_bytes=None,
+                            recent_window_sec=0.0,
                         )
                         if stall_action == "warn":
                             logger.warning(
@@ -1636,14 +1845,14 @@ class MPEGTSStreamer:
                         if stall_action == "abort":
                             # #region agent log
                             try:
-                                _dbg = Path(__file__).resolve().parents[2] / ".cursor" / "debug-aded3c.log"
+                                _dbg = Path(__file__).resolve().parents[2] / ".cursor" / "debug-ff665a.log"
                                 _dbg.parent.mkdir(parents=True, exist_ok=True)
                                 with _dbg.open("a", encoding="utf-8") as _fh:
                                     _fh.write(
                                         json.dumps(
                                             {
-                                                "sessionId": "aded3c",
-                                                "runId": "stall-fix",
+                                                "sessionId": "ff665a",
+                                                "runId": "post-fix",
                                                 "hypothesisId": "H1",
                                                 "location": "mpegts_streamer.py:stall",
                                                 "message": "FFmpeg mid-stream stall abort",
@@ -1771,6 +1980,32 @@ class MPEGTSStreamer:
             return None, "libx264"
         return chosen_hwaccel, chosen_encoder
     
+    @staticmethod
+    def _clock_join_seek_allowed(
+        source: Optional["StreamSource"], input_url: Union[str, tuple]
+    ) -> bool:
+        """Clock-join -ss is safe for local files and verified faststart Archive copies.
+
+        Remote Archive MP4s with the moov atom at the tail took 40-55 s to open
+        (Issue 41c); seeking them on tune would miss the first-chunk budget.
+        """
+        name = str(getattr(source, "value", source) or "").upper()
+        if "ARCHIVE" not in name:
+            return False
+        urls = input_url if isinstance(input_url, tuple) else (input_url,)
+        for url in urls:
+            text = str(url)
+            if text.startswith("/") or text.startswith("file:"):
+                return True
+            try:
+                from streamtv.utils import archive_derivative
+
+                if archive_derivative.is_verified_ref(text):
+                    return True
+            except Exception:
+                return False
+        return False
+
     def _archive_tune_seek_args(
         self,
         source: Optional["StreamSource"],
@@ -1820,6 +2055,7 @@ class MPEGTSStreamer:
         *,
         archive_tune_seek_seconds: float = 0.0,
         youtube_resume_seek_seconds: float = 0.0,
+        tune_seek_seconds: float = 0.0,
     ) -> List[str]:
         """Build FFmpeg command for MPEG-TS transcoding with smart codec selection.
 
@@ -1882,6 +2118,12 @@ class MPEGTSStreamer:
         can_copy_video = codec_info and codec_info.get('can_copy_video', False)
         can_copy_audio = codec_info and codec_info.get('can_copy_audio', False)
         if overlay_si is not None:
+            can_copy_video = False
+        # Mini-Dev: upscale only sources below 720 lines (flag default off).
+        upscale_720 = overlay_si is None and scale_720.should_upscale(
+            scale_720.geometry_from_info(codec_info)
+        )
+        if upscale_720:
             can_copy_video = False
         video_codec = codec_info.get('video_codec', 'unknown') if codec_info else 'unknown'
         
@@ -1959,6 +2201,14 @@ class MPEGTSStreamer:
             needs_video_transcode=needs_video_transcode,
             is_mpeg4=is_mpeg4,
         )
+        if upscale_720:
+            # Software scale/pad needs system-memory frames; keep libx264 policy.
+            chosen_hwaccel, chosen_encoder = None, "libx264"
+            logger.info(
+                "Mini 720p upscale: %sx%s -> 1280x720 letterbox (libx264)",
+                codec_info.get("width"),
+                codec_info.get("height"),
+            )
         use_hwaccel = bool(chosen_hwaccel and needs_video_transcode and not is_mpeg4)
         
         if can_copy_video and can_copy_audio:
@@ -2028,12 +2278,19 @@ class MPEGTSStreamer:
                 # YouTube / Archive.org VOD: no -reconnect_at_eof — finite items must
                 # terminate so continuous playout advances (RC-3; Magnum Archive loop
                 # 2026-07-17). Keep mid-stream reconnects only.
+                # Mini-Dev: reconnect_on_network_error / 5xx + bounded retries;
+                # rw_timeout aborts a hung socket read into reconnect (not trickle).
                 cmd.extend([
                     "-timeout", timeout,
+                    "-rw_timeout", timeout,
                     "-user_agent", "Mozilla/5.0 (compatible; StreamTV/1.0)",
                     "-reconnect", "1",
                     "-reconnect_streamed", "1",
+                    "-reconnect_on_network_error", "1",
+                    "-reconnect_on_http_error", "5xx",
                     "-reconnect_delay_max", reconnect_delay,
+                    "-reconnect_max_retries", "5",
+                    "-reconnect_delay_total_max", "60",
                     "-multiple_requests", "1",
                 ])
             else:
@@ -2124,6 +2381,17 @@ class MPEGTSStreamer:
         is_drm_hls = '.m3u8' in input_url.lower() and ('drm' in input_url.lower() or 'lls.pbs.org' in input_url.lower())
 
         seek_args = self._archive_tune_seek_args(source, archive_tune_seek_seconds)
+        if (
+            not seek_args
+            and tune_seek_seconds > 0
+            and self._clock_join_seek_allowed(source, input_url)
+        ):
+            logger.info(
+                "Clock join: FFmpeg -ss %.1fs for %s",
+                tune_seek_seconds,
+                getattr(source, "value", source),
+            )
+            seek_args = ["-ss", f"{tune_seek_seconds:.3f}"]
         
         
         # Use more lenient settings for MPEG-4/AVI files (often have timing issues).
@@ -2175,7 +2443,9 @@ class MPEGTSStreamer:
             )
             yt_seek_args = (
                 [] if _yt_live
-                else self._youtube_resume_seek_args(youtube_resume_seek_seconds)
+                else self._youtube_resume_seek_args(
+                    youtube_resume_seek_seconds or tune_seek_seconds
+                )
             )
             if not _yt_live:
                 cmd.append(INPUT_FLAG_REALTIME)
@@ -2261,6 +2531,8 @@ class MPEGTSStreamer:
         # Do not force -bsf:v dump_extra here — it fails on many IA MP4s with
         # "Error applying bitstream filters ... Invalid data" (runtime evidence).
         # https://ffmpeg.org/ffmpeg-bitstream-filters.html#h264_005fmp4toannexb
+        if upscale_720:
+            cmd.extend(["-vf", VF_SCALE_PAD_720])
         if can_copy_video:
             if src_youtube:
                 # RC-1: probe-driven Annex-B gating. HLS/TS input is already
@@ -2314,6 +2586,8 @@ class MPEGTSStreamer:
                 "-pix_fmt", "yuv420p",
                 "-g", "50",
             ])
+            if upscale_720:
+                cmd.extend(["-tune", X264_TUNE_UPSCALE_720])
             logger.debug(f"Video: Using software H.264 with error correction (libx264, preset={preset})")
         
         # AUDIO CODEC SELECTION (Smart mode)

@@ -16,6 +16,12 @@ from typing import Union
 # Pause *before* healer STREAMTV_TUNARRAM_MAX_USED_PCT=55 / MIN_FREE_MB=300.
 DEFAULT_PAUSE_USED_PCT = 50.0
 DEFAULT_PAUSE_MIN_FREE_MB = 400.0
+# Large SSD cache volumes (>> 2 GiB RAM disk) only pause near full or <10 GiB free.
+SSD_LARGE_FREE_BYTES = 10 * 1024 * 1024 * 1024
+SSD_PAUSE_USED_PCT = 92.0
+# Prefetch pauses at SSD_PAUSE_USED_PCT. On-air / boundary-prime may continue
+# on a large SSD while free space stays >= SSD_LARGE_FREE_BYTES.
+SSD_PRIORITY_PAUSE_USED_PCT = 97.0
 
 PathLike = Union[str, Path]
 
@@ -27,21 +33,51 @@ def should_pause_new_downloads(
     max_used_pct: float = DEFAULT_PAUSE_USED_PCT,
     min_free_mb: float = DEFAULT_PAUSE_MIN_FREE_MB,
 ) -> bool:
-    """True when a new prefetch download would race the 2 Gi volume."""
+    """True when a new prefetch download would race the cache volume."""
+    free_int = int(free_bytes)
+    if free_int >= SSD_LARGE_FREE_BYTES:
+        return used_pct >= SSD_PAUSE_USED_PCT
     if used_pct >= max_used_pct:
         return True
-    return int(free_bytes) < int(min_free_mb * 1024 * 1024)
+    return free_int < int(min_free_mb * 1024 * 1024)
+
+
+def should_pause_priority_downloads(
+    used_pct: float,
+    free_bytes: int,
+    *,
+    max_used_pct: float = DEFAULT_PAUSE_USED_PCT,
+    min_free_mb: float = DEFAULT_PAUSE_MIN_FREE_MB,
+) -> bool:
+    """True when on-air or boundary-prime downloads must stop.
+
+    Large SSDs keep a 10 GiB floor so first-click heads can still download
+    after prefetch has paused at 92% used.
+    """
+    free_int = int(free_bytes)
+    if free_int >= SSD_LARGE_FREE_BYTES:
+        return used_pct >= SSD_PRIORITY_PAUSE_USED_PCT
+    return should_pause_new_downloads(
+        used_pct,
+        free_bytes,
+        max_used_pct=max_used_pct,
+        min_free_mb=min_free_mb,
+    )
 
 
 def effective_download_concurrency(
     configured_max: int,
     *,
     youtube_full_cache: bool,
+    large_ssd: bool = False,
 ) -> int:
-    """youtube_full_cache: at most one yt-dlp so a single file cannot race N-wide."""
+    """Cap youtube_full_cache: 1 on a small RAM disk, 2 on a large SSD."""
     configured = max(0, int(configured_max))
     if youtube_full_cache:
-        return 0 if configured == 0 else min(configured, 1)
+        if configured == 0:
+            return 0
+        cap = 2 if large_ssd else 1
+        return min(configured, cap)
     return configured
 
 
@@ -55,7 +91,25 @@ def download_dispatch_limit(
     if should_pause_new_downloads(used_pct, free_bytes):
         return 0
     return effective_download_concurrency(
-        configured_max, youtube_full_cache=youtube_full_cache
+        configured_max,
+        youtube_full_cache=youtube_full_cache,
+        large_ssd=int(free_bytes) >= SSD_LARGE_FREE_BYTES,
+    )
+
+
+def priority_download_dispatch_limit(
+    *,
+    configured_max: int,
+    youtube_full_cache: bool,
+    used_pct: float,
+    free_bytes: int,
+) -> int:
+    if should_pause_priority_downloads(used_pct, free_bytes):
+        return 0
+    return effective_download_concurrency(
+        configured_max,
+        youtube_full_cache=youtube_full_cache,
+        large_ssd=int(free_bytes) >= SSD_LARGE_FREE_BYTES,
     )
 
 

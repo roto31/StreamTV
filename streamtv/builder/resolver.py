@@ -1,4 +1,4 @@
-"""URL resolution for Channel Builder — Archive.org, YouTube, PBS, Plex, community."""
+"""URL resolution for Channel Builder — Archive.org, YouTube, community."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 import yt_dlp
 
-from streamtv.builder.pbs_show import expand_pbs_show
 from streamtv.builder.sources import detect_source_for_url, get_source
 from streamtv.builder.titles import humanize_media_title, title_from_media_url
 from streamtv.youtube.ydl_opts import youtube_ydl_opts
@@ -41,10 +40,7 @@ def detect_url_kind(url: str) -> str:
         return "youtube_playlist"
     if "youtube.com" in lower or "youtu.be" in lower:
         return "youtube"
-    if "pbs.org" in lower:
-        path = urlparse(url).path.lower().rstrip("/")
-        if "/show/" in path and "/video/" not in path:
-            return "pbs_show"
+    if "pbs.org" in lower or "pbskids.org" in lower:
         return "pbs"
     if lower.startswith("plex://") or "/library/metadata/" in lower:
         return "plex"
@@ -165,6 +161,10 @@ def resolve_youtube_playlist(url: str) -> list[dict[str, Any]]:
         extract_flat="in_playlist",
     )
     results: list[dict[str, Any]] = []
+    from streamtv.youtube.request_budget import ON_AIR, acquire_youtube_slot
+
+    if not acquire_youtube_slot(ON_AIR):
+        raise ValueError("YouTube hourly request limit reached; try again later")
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
@@ -226,6 +226,10 @@ def resolve_single_url(url: str) -> dict[str, Any]:
 
     if kind == "youtube":
         opts = youtube_ydl_opts(quiet=True, no_warnings=True, skip_download=True)
+        from streamtv.youtube.request_budget import ON_AIR, acquire_youtube_slot
+
+        if not acquire_youtube_slot(ON_AIR):
+            raise ValueError("YouTube hourly request limit reached; try again later")
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
@@ -277,31 +281,14 @@ def resolve_single_url(url: str) -> dict[str, Any]:
         }
 
     if kind == "pbs":
-        path = urlparse(url).path.lower().rstrip("/")
-        slug = path.rsplit("/", 1)[-1] if path else "pbs_item"
-        title = slug.replace("-", " ").title()
-        if "/video/" in path:
-            title = f"PBS Video — {title}"
-        return {
-            "url": url,
-            "title": title,
-            "source": "pbs",
-            "stream_id": _slugify(url),
-            "duration": None,
-            "upload_date": None,
-        }
+        raise ValueError(
+            "PBS URLs are retired. Choose an Archive.org or YouTube URL."
+        )
 
     if kind == "plex":
-        path = urlparse(url).path
-        slug = path.rsplit("/", 1)[-1] if path else "plex_item"
-        return {
-            "url": url,
-            "title": f"Plex — {slug}",
-            "source": "plex",
-            "stream_id": _slugify(url),
-            "duration": None,
-            "upload_date": None,
-        }
+        raise ValueError(
+            "Plex library URLs are retired. Choose an Archive.org or YouTube URL."
+        )
 
     if kind.startswith("community:"):
         return resolve_community_url(url, f"community:{kind.split(':', 1)[1]}")
@@ -316,21 +303,11 @@ def expand_url(url: str, *, draft: Optional[BuilderDraft] = None) -> list[dict[s
         return resolve_archive_collection(url)
     if kind == "youtube_playlist":
         return resolve_youtube_playlist(url)
-    if kind == "pbs_show":
-        filter_episodes = bool(draft and draft.pbs_filter_full_episodes)
-        min_seconds = draft.pbs_min_episode_seconds if draft else 300
-        return expand_pbs_show(
-            url,
-            filter_full_episodes=filter_episodes,
-            min_episode_seconds=min_seconds,
+    if kind in ("pbs", "pbs_show"):
+        raise ValueError(
+            "PBS URLs are retired. Choose an Archive.org or YouTube URL."
         )
     items = [resolve_single_url(url)]
-    if draft and draft.pbs_filter_full_episodes and all(item.get("source") == "pbs" for item in items):
-        from streamtv.builder.pbs_episode_filter import filter_full_pbs_episodes
-
-        items = filter_full_pbs_episodes(items, min_seconds=draft.pbs_min_episode_seconds)
-        if not items:
-            raise ValueError("No full PBS episodes matched the duration/title filter")
     return items
 
 

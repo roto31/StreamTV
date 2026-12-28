@@ -9,6 +9,45 @@ import re
 
 logger = logging.getLogger(__name__)
 
+
+import time as _cookie_time
+
+_COOKIE_CACHE: dict[str, tuple[float, int, dict]] = {}
+
+
+def reset_archive_cookie_cache() -> None:
+    _COOKIE_CACHE.clear()
+
+
+def load_archive_cookies_cached(cookies_file: str) -> tuple[dict, bool]:
+    """Parse Netscape cookies. Returns (cookies, from_cache).
+
+    Cache key is path mtime+size so uploads refresh without a process restart.
+    """
+    from pathlib import Path
+
+    path = Path(cookies_file)
+    if not path.exists():
+        return {}, False
+    stat = path.stat()
+    stamp = (stat.st_mtime, stat.st_size)
+    hit = _COOKIE_CACHE.get(cookies_file)
+    if hit is not None and hit[0] == stamp[0] and hit[1] == stamp[1]:
+        return dict(hit[2]), True
+    cookies: dict[str, str] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                cookies[parts[5]] = parts[6]
+    _COOKIE_CACHE[cookies_file] = (stamp[0], stamp[1], dict(cookies))
+    return cookies, False
+
+
+
 # Cookies required for Archive.org authenticated downloads (not full browser export).
 ARCHIVE_ORG_FFMPEG_COOKIE_NAMES = frozenset({
     "logged-in-user",
@@ -48,39 +87,45 @@ class ArchiveOrgAdapter:
                 self.use_authentication = False
     
     def _load_cookies_from_file(self):
-        """Load cookies from Netscape format cookies file (like YouTube)"""
+        """Load cookies from Netscape format cookies file (cached parse)."""
         try:
             from pathlib import Path
-            cookies_path = Path(self.cookies_file)
-            if not cookies_path.exists():
+            if not self.cookies_file:
+                return
+            cookies, from_cache = load_archive_cookies_cached(self.cookies_file)
+            if not cookies and not Path(self.cookies_file).exists():
                 logger.warning(f"Archive.org cookies file not found: {self.cookies_file}")
                 logger.warning("To fix: Visit http://localhost:8410/api/auth/archive and upload your Archive.org cookies file")
                 return
-            
-            cookies = {}
-            with open(cookies_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    # Skip comments and empty lines
-                    if not line or line.startswith('#'):
-                        continue
-                    
-                    # Netscape format: domain flag path secure expiration name value
-                    parts = line.split('\t')
-                    if len(parts) >= 7:
-                        name = parts[5]
-                        value = parts[6]
-                        cookies[name] = value
-            
             if cookies:
                 self._session_cookies = cookies
                 self._authenticated = True
-                logger.info(f"Loaded {len(cookies)} cookies from {self.cookies_file}")
-                logger.debug(f"Cookie names: {', '.join(cookies.keys())}")
+                if not from_cache:
+                    logger.info(f"Loaded {len(cookies)} cookies from {self.cookies_file}")
             else:
                 logger.warning(f"No valid cookies found in {self.cookies_file}")
         except Exception as e:
             logger.error(f"Error loading Archive.org cookies from file: {e}")
+
+    async def _reload_cookies_from_file(self) -> None:
+        """Reload cookies off the event loop (cold tunes must not block)."""
+        import asyncio
+
+        if not self.cookies_file:
+            return
+        try:
+            cookies, _from_cache = await asyncio.to_thread(
+                load_archive_cookies_cached, self.cookies_file
+            )
+        except Exception as exc:
+            logger.error(f"Error loading Archive.org cookies from file: {exc}")
+            return
+        if cookies:
+            self._session_cookies = cookies
+            self._authenticated = True
+        else:
+            self._session_cookies = None
+            self._authenticated = False
 
     def ffmpeg_cookie_header(self) -> Optional[str]:
         """Minimal Cookie header for FFmpeg (avoids overlong-headers on CDN URLs)."""
@@ -116,9 +161,8 @@ class ArchiveOrgAdapter:
         if self.use_authentication:
             # If cookies file is provided, use those cookies (preferred method)
             if self.cookies_file:
-                # Always reload cookies from file to ensure they're fresh
-                # This handles the case where cookies were uploaded after StreamManager was created
-                self._load_cookies_from_file()
+                # Refresh off the event loop; in-process cache skips repeat parses.
+                await self._reload_cookies_from_file()
                 
                 if self._session_cookies:
                     for name, value in self._session_cookies.items():
@@ -514,7 +558,7 @@ class ArchiveOrgAdapter:
                         file_parts = path_parts[idx + 2:]
                         if file_parts:
                             filename = '/'.join(file_parts)
-                            return unquote(filename).replace('+', ' ')
+                            return unquote(filename.replace('+', ' '))
         except Exception as e:
             logger.error(f"Error extracting Archive.org filename: {e}")
         return None

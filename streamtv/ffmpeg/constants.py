@@ -28,8 +28,12 @@ BSF_H264_DUMP_EXTRA = "dump_extra"
 # and therefore require h264_mp4toannexb when copying into MPEG-TS.
 AVCC_CONTAINER_HINTS = ("mp4", "mov", "m4a", "3gp", "matroska", "webm")
 
-# YouTube signed CDN URLs are valid ~6 minutes. Cache resolved URLs for less.
-YOUTUBE_URL_TTL_VOD_SECONDS = 240
+# YouTube signed CDN URLs are valid ~6 minutes. Reuse a resolved URL for at most
+# 90s so a long-running ffmpeg opening it still has most of its validity left.
+YOUTUBE_URL_TTL_VOD_SECONDS = 90
+# One mid-stream URL refresh is budgeted per this many seconds of item duration.
+# Independent of the reuse TTL above so shortening reuse does not inflate the budget.
+YOUTUBE_REFRESH_BUDGET_SECONDS = 240
 YOUTUBE_URL_TTL_LIVE_SECONDS = 25
 
 # yt-dlp client policy (PO Token Guide + yt-dlp 2026.08+ defaults).
@@ -71,3 +75,22 @@ def youtube_format_selector(max_height: int = 1080) -> str:
         f"/best[ext=mp4][height<={h}]"
         f"/best[height<={h}]"
     )
+
+# Mini-Dev 720p upscale (STREAMTV_SCALE_720=1, default off). Only sources whose
+# probed height is below SCALE_720_MIN_SOURCE_HEIGHT are re-encoded onto a
+# letterboxed 1280x720 canvas; 720p/1080p stay remuxed so Plex can downscale.
+SCALE_720_WIDTH = 1280
+SCALE_720_HEIGHT = 720
+SCALE_720_MIN_SOURCE_HEIGHT = 720
+# Bake non-square pixel aspect first, then fit inside the canvas (even sizes
+# for yuv420p) and pad to exactly 1280x720 so the SPS matches plex_hold.ts.
+VF_SCALE_PAD_720 = (
+    "scale=iw*sar:ih,setsar=1,"
+    f"scale={SCALE_720_WIDTH}:{SCALE_720_HEIGHT}"
+    ":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic,"
+    f"pad={SCALE_720_WIDTH}:{SCALE_720_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,"
+    "setsar=1"
+)
+# Upscale path only: no B-frames/lookahead keeps encoder delay (and A/V skew
+# vs the copied/AAC audio) minimal; SD material does not need the extra RD.
+X264_TUNE_UPSCALE_720 = "zerolatency"

@@ -74,3 +74,98 @@ def ensure_netscape_cookies(
     if txt_path.is_file():
         return str(txt_path.resolve())
     return cookies_file
+
+
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
+from typing import Iterator
+
+# Year 2286 in Unix seconds; anything larger is almost certainly a raw Chrome
+# WebKit 1601 microsecond timestamp (17 digits, e.g. 13475205199618456).
+MAX_UNIX_EXPIRY_SECONDS = 10_000_000_000
+_YOUTUBE_CORE_AUTH_COOKIES = frozenset({"__Secure-3PSID", "__Secure-1PSID", "SAPISID"})
+
+
+@contextmanager
+def readonly_cookiefile(cookies_file: Optional[str]) -> Iterator[Optional[str]]:
+    """Yield a disposable 0600 copy of cookies_file so yt-dlp never overwrites the live file."""
+    if not cookies_file:
+        yield None
+        return
+    from streamtv.youtube.accounts import active_cookiefile
+
+    cookies_file = active_cookiefile(cookies_file) or cookies_file
+    src = Path(cookies_file).expanduser()
+    if not src.is_file():
+        yield cookies_file
+        return
+    fd, tmp_name = tempfile.mkstemp(prefix="streamtv-yt-cookies-", suffix=".txt")
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        shutil.copyfile(src, tmp_path)
+        yield str(tmp_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def validate_netscape_cookies(
+    text: str,
+    *,
+    domain_hint: str,
+    label: str = "Cookies",
+    require_youtube_auth: bool = False,
+) -> None:
+    """Validate Netscape cookies.txt; reject WebKit timestamps and incomplete YouTube auth."""
+    lower = text.lower()
+    if "# netscape" not in lower and "\t" not in text:
+        raise ValueError(
+            f"{label}: not a Netscape cookies.txt (missing Netscape header / tabs). "
+            "Export with 'Get cookies.txt LOCALLY' (Chrome) or 'cookies.txt' (Firefox)."
+        )
+    if domain_hint.lower() not in lower:
+        raise ValueError(
+            f"{label}: no '{domain_hint}' cookies found. Sign in on that site in the "
+            "browser, then re-export."
+        )
+
+    yt_names: set[str] = set()
+    webkit_rows: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        dom, _flag, _path, _sec, exp, name = parts[:6]
+        if exp.isdigit() and int(exp) > MAX_UNIX_EXPIRY_SECONDS:
+            webkit_rows.append(f"{dom}:{name}")
+        dom_l = dom.lower().lstrip(".")
+        if dom_l == "youtube.com" or dom_l.endswith(".youtube.com"):
+            yt_names.add(name)
+
+    if webkit_rows:
+        sample = ", ".join(webkit_rows[:3])
+        raise ValueError(
+            f"{label}: detected raw WebKit/Chrome microsecond expiry timestamps ({sample}) "
+            "instead of Unix epoch seconds. Re-export with 'Get cookies.txt LOCALLY'."
+        )
+
+    if require_youtube_auth:
+        if "LOGIN_INFO" not in yt_names:
+            raise ValueError(
+                f"{label}: missing LOGIN_INFO on .youtube.com (not a full signed-in export). "
+                "Sign into youtube.com in a fresh Incognito window, open youtube.com/robots.txt, "
+                "export via 'Get cookies.txt LOCALLY', then close Incognito without signing out."
+            )
+        if not (yt_names & _YOUTUBE_CORE_AUTH_COOKIES):
+            raise ValueError(
+                f"{label}: missing core YouTube auth cookies "
+                f"({", ".join(sorted(_YOUTUBE_CORE_AUTH_COOKIES))}) on .youtube.com."
+            )

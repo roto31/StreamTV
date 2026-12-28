@@ -199,3 +199,47 @@ def test_first_chunk_budget_archive_vs_default(monkeypatch: pytest.MonkeyPatch) 
     assert mpegts_streamer._first_chunk_timeout_sec(("a", "b")) == 15.0
     monkeypatch.setenv("STREAMTV_ARCHIVE_FIRST_CHUNK_SEC", "5")
     assert mpegts_streamer._first_chunk_timeout_sec(CDN_MP4) + extended == 25.0
+
+def test_load_rejects_geometry_only_sidecar(tmp_path: Path, monkeypatch) -> None:
+    """Geometry fill must not become a streaming probe-cache hit."""
+    from streamtv.utils import archive_probe_cache
+
+    monkeypatch.setattr(
+        archive_probe_cache.config.cache, "cache_directory", str(tmp_path)
+    )
+    url = (
+        "https://archive.org/download/1992-winter-olympics-day-07-pt.-2/"
+        "1992%20Winter%20Olympics%20-%20Day%2007%20Pt.%202.mp4"
+    )
+    path = archive_probe_cache.sidecar_path(
+        "1992-winter-olympics-day-07-pt.-2",
+        "1992 Winter Olympics - Day 07 Pt. 2.mp4",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '{"identifier":"1992-winter-olympics-day-07-pt.-2",'
+        '"filename":"1992 Winter Olympics - Day 07 Pt. 2.mp4",'
+        '"probed_at":9999999999,'
+        '"codec_info":{"video_codec":"h264","width":640,"height":480,'
+        '"profile":"Constrained Baseline"}}',
+        encoding="utf-8",
+    )
+    assert archive_probe_cache.load(url) is None
+    assert archive_probe_cache.video_geometry(
+        {"video_codec": "h264", "width": 640, "height": 480}
+    ) == (640, 480)
+
+def test_save_merges_geometry_without_stripping_codecs(
+    _isolated_probe_cache: Path,
+) -> None:
+    assert archive_probe_cache.save(ARCHIVE_MP4, dict(H264_INFO))
+    assert archive_probe_cache.save(
+        ARCHIVE_MP4,
+        {"video_codec": "h264", "width": 640, "height": 480, "profile": "High"},
+    )
+    loaded = archive_probe_cache.load(ARCHIVE_MP4)
+    assert loaded is not None
+    assert loaded["audio_codec"] == "aac"
+    assert loaded["can_copy_video"] is True
+    assert loaded["width"] == 640
+    assert loaded["height"] == 480

@@ -39,6 +39,16 @@
             <div style="font-weight: 600; margin-bottom: 6px;">Updates</div>
             <div style="color: var(--text-secondary); font-size: 14px;">Version, release notes, apply update, download DMG</div>
         </a>
+        <a class="card" href="/settings/tunarr-remote" style="text-decoration: none; color: inherit; padding: 20px;">
+            <div style="font-weight: 600; margin-bottom: 6px;">Tunarr Remote Streams</div>
+            <div style="color: var(--text-secondary); font-size: 14px;">Publish channels to Tunarr and get the Plex guide URL</div>
+        </a>
+        {% if ai_ops_available %}
+        <a class="card" href="/settings/ai-ops" style="text-decoration: none; color: inherit; padding: 20px;">
+            <div style="font-weight: 600; margin-bottom: 6px;">AI Ops (optional)</div>
+            <div style="color: var(--text-secondary); font-size: 14px;">Observe MCP for Cursor / Claude — not required for playout</div>
+        </a>
+        {% endif %}
         <a class="card" href="/settings/troubleshooting" style="text-decoration: none; color: inherit; padding: 20px;">
             <div style="font-weight: 600; margin-bottom: 6px;">Troubleshooting</div>
             <div style="color: var(--text-secondary); font-size: 14px;">Diagnostic and playback scripts (hover for details)</div>

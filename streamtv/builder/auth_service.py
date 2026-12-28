@@ -35,10 +35,7 @@ def apply_pbs_cookies(path: Path) -> None:
             "use_authentication": True,
         },
     )
-    manager = StreamManager()
-    if manager.pbs_adapter:
-        manager.pbs_adapter.cookies_file = str(path.absolute())
-        manager.pbs_adapter._load_cookies_from_file()
+    # PBS streaming is retired; persist the cookie path only.
 
 
 def apply_archive_credentials(username: str, password: str) -> dict:
@@ -69,10 +66,6 @@ def apply_plex_credentials(base_url: str, token: str) -> dict:
             "use_for_epg": config.plex.use_for_epg,
         },
     )
-    manager = StreamManager()
-    if manager.plex_adapter:
-        manager.plex_adapter.base_url = base_url.rstrip("/")
-        manager.plex_adapter.token = token
     return {"status": "success", "scope": "plex"}
 
 

@@ -1,17 +1,17 @@
 """Settings API endpoints"""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from ..config import config
 from .schemas import (
-    FFmpegSettingsResponse, 
+    FFmpegSettingsResponse,
     FFmpegSettingsUpdate,
     HDHomeRunSettingsResponse,
     HDHomeRunSettingsUpdate,
     PlayoutSettingsResponse,
     PlayoutSettingsUpdate,
     PlexSettingsResponse,
-    PlexSettingsUpdate
+    PlexSettingsUpdate,
 )
 
 router = APIRouter(prefix="/settings", tags=["Settings"])

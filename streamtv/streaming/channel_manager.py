@@ -1,18 +1,22 @@
 """Channel manager for continuous background streaming (StreamTV Schedule v1)."""
 
 import asyncio
+import json
 import logging
 import os
+import time as time_mod
 from typing import Any, Dict, Optional, AsyncIterator, List
 from datetime import datetime, timedelta, time
 from collections import deque
+from pathlib import Path
 import weakref
 
 from streamtv.database import Channel, MediaItem
 from streamtv.database.models import ChannelPlaybackPosition, PlayoutMode, StreamSource
 from sqlalchemy.orm import Session
 from streamtv.streaming.mpegts_streamer import MPEGTSStreamer
-from streamtv.streaming.mpegts_keepalive import keepalive_chunk
+from streamtv.streaming.mpegts_keepalive import is_keepalive_chunk, keepalive_chunk
+from streamtv.utils.resolve_failure import clear_resolve_failure, note_resolve_failure
 from streamtv.streaming.archive_org_playback import skip_non_mp4_archive_item
 from streamtv.config import config
 from streamtv.utils.clock import utc_now_naive
@@ -23,6 +27,16 @@ from streamtv.utils.clock import utc_now_naive
 # After mid-stream Archive FFmpeg stall with a tuned client: do not sit on
 # keepalive / cache-wait (Plex freeze → "Can't play this"). Default 20s.
 _DEFAULT_STALL_HANDOFF_SEC = 20.0
+# Cold Archive tune whose warm ring head was already downloading before the
+# tune: wait this long (keepalive) for it instead of the 3s CDN rescue. Ring
+# heads land in ~2-15s on the Mini; stays under Plex's ~25s tune window.
+_ARCHIVE_WARM_HEAD_WAIT_SEC = 12.0
+
+# Boundary priming: start downloads for upcoming items until this much airtime is
+# covered (Archive needs ~2 min to buffer at CDN speeds), so a boundary opens from a
+# local file instead of a cold CDN. Always primes the next item; capped item count.
+_PRIME_LEAD_SECONDS = 240.0
+_PRIME_MAX_ITEMS = 4
 
 
 def is_ffmpeg_stall_error(exc: BaseException) -> bool:
@@ -54,6 +68,17 @@ def stall_resume_seek_seconds(
     return played
 
 
+def clock_join_enabled(channel_number: object) -> bool:
+    """Wall-clock join for this channel (Mini-Dev).
+
+    STREAMTV_CLOCK_JOIN_CHANNELS is a comma list of channel numbers, "all", or
+    empty/unset for off. Read per tune so rollout needs no code change.
+    """
+    raw = os.environ.get("STREAMTV_CLOCK_JOIN_CHANNELS", "")
+    wanted = {part.strip() for part in raw.split(",") if part.strip()}
+    return "all" in wanted or str(channel_number) in wanted
+
+
 def stall_handoff_sec() -> float:
     """Max keepalive/cache wait after a stall before advancing (clients tuned)."""
     try:
@@ -61,6 +86,56 @@ def stall_handoff_sec() -> float:
     except ValueError:
         raw = _DEFAULT_STALL_HANDOFF_SEC
     return max(5.0, min(raw, 120.0))
+
+
+def keepalive_only_recover_sec() -> float:
+    """Client-visible null-only seconds before mid-item recover/advance."""
+    try:
+        raw = float(os.environ.get("STREAMTV_KEEPALIVE_ONLY_RECOVER_SEC", "12"))
+    except ValueError:
+        raw = 25.0
+    return max(5.0, min(raw, 120.0))
+
+
+def keepalive_recover_grace_sec() -> float:
+    """Ignore keepalive-only right after an item starts (Archive open / boundary)."""
+    try:
+        raw = float(os.environ.get("STREAMTV_KEEPALIVE_RECOVER_GRACE_SEC", "8"))
+    except ValueError:
+        raw = 45.0
+    return max(0.0, min(raw, 180.0))
+
+
+def _agent_debug_log(
+    *,
+    hypothesis_id: str,
+    location: str,
+    message: str,
+    data: Dict[str, Any],
+) -> None:
+    # #region agent log
+    try:
+        path = Path(__file__).resolve().parents[2] / ".cursor" / "debug-ff665a.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "sessionId": "ff665a",
+                        "runId": "post-fix",
+                        "hypothesisId": hypothesis_id,
+                        "location": location,
+                        "message": message,
+                        "data": data,
+                        "timestamp": int(time_mod.time() * 1000),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except Exception:
+        pass
+    # #endregion
 
 
 def _youtube_only_boot_defer() -> frozenset:
@@ -258,6 +333,8 @@ class ChannelStream:
         self._stop_requested = False
         self._lock = asyncio.Lock()
         self._client_count = 0
+        self._held_since_mono: Optional[float] = None
+        self._client_wake_event: asyncio.Event = asyncio.Event()
         
         # Playout timeline tracking (ErsatzTV-style)
         self._playout_start_time: Optional[datetime] = None
@@ -270,9 +347,28 @@ class ChannelStream:
         self._direct_stream_fallback = False
         self._item_stream_retries: Dict[int, int] = {}
         self._pending_archive_tune_seek_seconds: float = 0.0
+        # Wall-clock join: offset for the next item start, and the offset the
+        # current item started at (added to played time in completion checks).
+        self._pending_clock_join_seconds: float = 0.0
+        self._clock_join_offset: float = 0.0
+        # Tune arrived before the schedule was loaded; apply join after boot.
+        self._clock_join_awaiting_schedule: bool = False
         self._abort_current_item_for_tune: bool = False
         # Idle tune-only auto-warm cadence (monotonic seconds); 0 = never run yet.
         self._last_auto_warm_mono: float = 0.0
+        # Mid-item keepalive-only watchdog (client-visible null padding).
+        import time as _init_time
+        self._last_payload_mono: float = _init_time.monotonic()
+        self._item_stream_started_mono: float = _init_time.monotonic()
+        self._playout_keepalive_since: Optional[float] = None
+        self._client_silence_since: Optional[float] = None
+        self._item_payload_seen: bool = False
+        self._keepalive_cooldown_until: float = 0.0
+        self._keepalive_recovering: bool = False
+        self._abort_for_keepalive_recover: bool = False
+        self._keepalive_resume_requested: bool = False
+        self._keepalive_resume_seek: float = 0.0
+        self._keepalive_recover_task: Optional[asyncio.Task] = None
 
     def _reload_on_item_boundary_enabled(self) -> bool:
         from streamtv.config import config
@@ -404,6 +500,7 @@ class ChannelStream:
             # Set flags FIRST to prevent new items from starting / supervised respawn
             self._stop_requested = True
             self._is_running = False
+            self._client_wake_event.set()
             if self._stream_task:
                 self._stream_task.cancel()
                 try:
@@ -459,6 +556,18 @@ class ChannelStream:
             )    
     def _broadcast_to_clients(self, chunk: bytes) -> None:
         """Push one MPEG-TS chunk to every tuned client queue."""
+        import time as _bc_time
+
+        now = _bc_time.monotonic()
+        if chunk and not is_keepalive_chunk(chunk):
+            self._last_payload_mono = now
+            self._playout_keepalive_since = None
+            self._item_payload_seen = True
+        else:
+            if self._playout_keepalive_since is None:
+                self._playout_keepalive_since = now
+            if self._client_count > 0 and self._keepalive_recover_ready():
+                self._maybe_schedule_keepalive_recovery()
         for queue in self._client_queues:
             try:
                 queue.put_nowait(chunk)
@@ -468,6 +577,190 @@ class ChannelStream:
                     queue.put_nowait(chunk)
                 except Exception:
                     pass
+
+    def _ffmpeg_start_is_priority(self) -> bool:
+        """Long-held tuner bypasses the cold-open cap (sweep clients do not)."""
+        import time as _prio_time
+
+        from streamtv.streaming.cold_open import held_client_priority_sec
+
+        since = getattr(self, "_held_since_mono", None)
+        if since is None or self._client_count <= 0:
+            return False
+        return _prio_time.monotonic() - float(since) >= held_client_priority_sec()
+
+    def _archive_handoff_wait_sec(self, warm_head_pending: bool = False) -> float:
+        """Cold tunes must not burn the 30s sweep window on keepalive.
+
+        Long-held clients keep the full stall-handoff budget so a boundary can
+        still open from a local partial. A warm ring head already in flight
+        gets a longer (still sub-tune-timeout) wait.
+        """
+        if self._ffmpeg_start_is_priority():
+            return stall_handoff_sec()
+        if warm_head_pending:
+            return min(_ARCHIVE_WARM_HEAD_WAIT_SEC, stall_handoff_sec())
+        return min(3.0, stall_handoff_sec())
+
+    def _keepalive_recover_ready(self) -> bool:
+        """True only after grace and a playout-side keepalive-only stretch.
+
+        Client queue timeouts alone do not start this clock — a starved client
+        queue must not abort a healthy Archive FFmpeg.
+        """
+        import time as _ready_time
+
+        now = _ready_time.monotonic()
+        if not getattr(self, "_item_payload_seen", False):
+            return False
+        if now < float(getattr(self, "_keepalive_cooldown_until", 0.0)):
+            return False
+        started = float(getattr(self, "_item_stream_started_mono", now))
+        if now - started < keepalive_recover_grace_sec():
+            return False
+        # Held tunes go quiet on an empty client queue (get_stream timeout),
+        # not only when playout broadcasts null packets. Cold start (no
+        # payload yet) uses the client clock only, so a KA broadcast alone
+        # does not abort an Archive open.
+        playout_since = getattr(self, "_playout_keepalive_since", None)
+        client_since = getattr(self, "_client_silence_since", None)
+        # Mid-item: only playout-broadcast KA can arm recover. Client queue
+        # starvation alone must not abort a healthy Archive FFmpeg (ship gate).
+        if getattr(self, "_item_payload_seen", False):
+            since = playout_since
+        else:
+            since = client_since
+        if since is None:
+            return False
+        threshold = keepalive_only_recover_sec()
+        if now - float(since) < threshold:
+            return False
+        last_payload = float(getattr(self, "_last_payload_mono", now))
+        if now - last_payload < threshold:
+            return False
+        return True
+
+    def _maybe_schedule_keepalive_recovery(self) -> None:
+        """Schedule recover when playout has been keepalive-only long enough."""
+        if self._keepalive_recovering or self._client_count <= 0:
+            return
+        if not self._keepalive_recover_ready():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = getattr(self, "_keepalive_recover_task", None)
+        if task is not None and not task.done():
+            return
+        self._keepalive_recover_task = loop.create_task(self._recover_keepalive_only())
+
+    async def _recover_keepalive_only(self) -> bool:
+        """Ladder: re-prime local Archive bytes, else abort item so playout advances."""
+        import time as _rec_time
+
+        if self._keepalive_recovering or self._client_count <= 0:
+            return False
+        self._keepalive_recovering = True
+        self._keepalive_cooldown_until = _rec_time.monotonic() + 90.0
+        self._playout_keepalive_since = None
+        gap = _rec_time.monotonic() - float(self._last_payload_mono)
+        media = getattr(self, "_last_played_media", None)
+        if (
+            media is None
+            and self._schedule_items
+            and 0 <= self._current_item_index < len(self._schedule_items)
+        ):
+            media = self._schedule_items[self._current_item_index].get("media_item")
+        title = (getattr(media, "title", None) or "?")[:60]
+        src = getattr(
+            getattr(media, "source", None),
+            "value",
+            getattr(media, "source", "?"),
+        )
+        logger.warning(
+            "Channel %s: keepalive-only for %.0fs (clients=%s source=%s); recovering — %s",
+            self.channel_number,
+            gap,
+            self._client_count,
+            src,
+            title,
+        )
+        try:
+            local_ready = False
+            if media is not None and getattr(media, "source", None) == StreamSource.ARCHIVE_ORG:
+                from streamtv.cache import get_runtime
+                from streamtv.cache.playback_mode import ring_buffer_max_bytes
+
+                cache_manager, download_queue = get_runtime()
+                if download_queue is not None:
+                    await download_queue.ensure_ring_buffer(media, ring_buffer_max_bytes())
+                if cache_manager is not None and getattr(media, "source_id", None):
+                    min_bytes = max(1, int(ring_buffer_max_bytes() * 0.1))
+                    if cache_manager.get_cached_path(
+                        media.source_id
+                    ) or cache_manager.get_buffer_path(media.source_id, min_bytes):
+                        local_ready = True
+            if local_ready:
+                played = max(
+                    0.0,
+                    _rec_time.monotonic()
+                    - float(getattr(self, "_item_stream_started_mono", _rec_time.monotonic())),
+                )
+                self._keepalive_resume_seek = played
+                self._keepalive_resume_requested = True
+                self._direct_stream_fallback = False
+                self._playout_keepalive_since = None
+                logger.info(
+                    "Channel %s: keepalive recover seek-resume %.0fs for %s",
+                    self.channel_number,
+                    played,
+                    title,
+                )
+                return True
+            # Archive mid-item: do not abort. FFmpeg stall (STREAMTV_FFMPEG_STALL_SEC)
+            # is the ship-safe resume path; aborting caused soak hang regressions.
+            if media is not None and getattr(media, "source", None) == StreamSource.ARCHIVE_ORG:
+                logger.warning(
+                    "Channel %s: keepalive recover — Archive has no local bytes yet; "
+                    "defer to FFmpeg stall (no abort) — %s",
+                    self.channel_number,
+                    title,
+                )
+                return False
+            self._abort_for_keepalive_recover = True
+            self._abort_current_item_for_tune = True
+            logger.warning(
+                "Channel %s: keepalive recover exhausted for %s; advancing",
+                self.channel_number,
+                title,
+            )
+            return False
+        finally:
+            self._keepalive_recovering = False
+
+
+    async def _guide_item_start_time(self, idx: int):
+        """Wall-clock start of idx when it is the guide item; otherwise now."""
+        now = utc_now_naive()
+        try:
+            pos = await self._get_current_position()
+            if int(pos.get("item_index", -1)) == int(idx):
+                offset = max(
+                    0.0,
+                    float(pos.get("cycle_position", 0))
+                    - float(pos.get("current_item_start", 0)),
+                )
+                return now - timedelta(seconds=offset)
+        except Exception:
+            return now
+        return now
+
+    def _take_clock_join_seconds(self) -> float:
+        offset = self._pending_clock_join_seconds if clock_join_enabled(self.channel_number) else 0.0
+        self._pending_clock_join_seconds = 0.0
+        self._clock_join_offset = offset
+        return offset
 
     def _consume_archive_tune_seek_seconds(self, *, eligible: bool) -> float:
         """Return pending archive tune seek once; only when eligible (archive tune path)."""
@@ -480,6 +773,9 @@ class ChannelStream:
     async def _jump_to_cached_item_for_tune(self) -> None:
         """Snap playout to the EPG timeline item when a tuner connects."""
         if not self._schedule_items:
+            # First tune after a restart connects before the schedule exists.
+            if clock_join_enabled(self.channel_number):
+                self._clock_join_awaiting_schedule = True
             return
 
         position = await self._get_current_position()
@@ -487,17 +783,34 @@ class ChannelStream:
         if start >= len(self._schedule_items):
             start = 0
 
+        join_on = clock_join_enabled(self.channel_number)
+        if join_on and self._client_count > 1:
+            # Another viewer is already watching this channel's single stream.
+            # Never restart or jump it; the new viewer joins what is on air.
+            logger.info(
+                f"Channel {self.channel_number}: additional tuner joins on-air item "
+                f"{self._current_item_index} (clients {self._client_count})"
+            )
+            return
+
         # Never skip forward on tune — wall-clock guide may be ahead of continuous playout.
-        if start > self._current_item_index:
+        # Issue 77: with clock join on, a new tune goes to the guide item instead.
+        if start > self._current_item_index and not join_on:
             logger.info(
                 f"Channel {self.channel_number}: tune join holds playout item "
                 f"{self._current_item_index} (wall-clock guide {start}; no forward skip)"
             )
             return
+        if start > self._current_item_index:
+            logger.info(
+                f"Channel {self.channel_number}: tune jumps to wall-clock guide item "
+                f"{start} (playout was {self._current_item_index})"
+            )
 
         # Do not skip ahead mid-song when playout lags the wall-clock guide.
         if (
-            self._is_running
+            not join_on
+            and self._is_running
             and self._current_item_index < start
             and self._current_item_start_time is not None
             and self._current_item_index < len(self._schedule_items)
@@ -516,13 +829,16 @@ class ChannelStream:
                 )
                 return
 
-        if start == self._current_item_index and self._is_running:
+        if start == self._current_item_index and self._is_running and not join_on:
             logger.info(
                 f"Channel {self.channel_number}: already streaming guide item "
                 f"{start}, skipping tune jump"
             )
         else:
             self._forced_item_index = start
+            if join_on and self._is_running:
+                # Restart at the clock position even when the item is the same.
+                self._abort_current_item_for_tune = True
         self._direct_stream_fallback = False
 
         schedule_item = self._schedule_items[start]
@@ -549,6 +865,17 @@ class ChannelStream:
                     f"Channel {self.channel_number}: archive tune seek "
                     f"{seek_offset:.1f}s into guide item {start}"
                 )
+
+        if join_on:
+            join_offset = compute_intra_item_tune_offset(position, schedule_item)
+            self._pending_clock_join_seconds = join_offset
+            self._forced_item_index = start
+            if media_item.source == StreamSource.ARCHIVE_ORG:
+                self._direct_stream_fallback = True
+            logger.info(
+                f"Channel {self.channel_number}: clock join {join_offset:.1f}s into "
+                f"guide item {start} ({media_item.title[:60]})"
+            )
 
         from streamtv.cache import get_runtime
 
@@ -604,6 +931,264 @@ class ChannelStream:
         )
         self._direct_stream_fallback = True
     
+    async def _stream_archive_with_stall_recovery(
+        self,
+        media_item: MediaItem,
+        *,
+        allow_direct_archive: bool,
+        tune_priority: bool,
+        archive_tune_seek_seconds: float,
+        guide_aligned_tune: bool,
+        label: str,
+    ) -> tuple[bool, bool, Optional[Exception]]:
+        """Stream an Archive.org item with EOF-complete (>=90%) and mid-item seek-resume.
+
+        Returns (sent_or_eof_complete, stall_failed, last_non_stall_exc).
+        """
+        import time as _stream_time
+
+        from streamtv.streaming.cold_open import cold_open_priority
+
+        _prio_token = cold_open_priority.set(self._ffmpeg_start_is_priority())
+        item_duration = float(getattr(media_item, "duration", 0) or 0)
+        played_this_pass = 0.0
+        pass_started = _stream_time.monotonic()
+        resume_left = _STALL_RESUME_ATTEMPTS
+        sent = False
+        stall_failed = False
+
+        while True:
+            resume_same = False
+            try:
+                async for chunk in self.streamer._stream_single_item(
+                    media_item,
+                    self.channel_number,
+                    allow_direct_archive=allow_direct_archive,
+                    tune_priority=tune_priority,
+                    archive_tune_seek_seconds=archive_tune_seek_seconds,
+                    **(
+                        {"tune_seek_seconds": getattr(self, "_clock_join_offset", 0.0)}
+                        if getattr(self, "_clock_join_offset", 0.0) > 0 and archive_tune_seek_seconds <= 0
+                        else {}
+                    ),
+                ):
+                    resume_seek = None
+                    if getattr(self, "_keepalive_resume_requested", False):
+                        resume_seek = float(getattr(self, "_keepalive_resume_seek", 0) or 0)
+                        self._keepalive_resume_requested = False
+                    ka_abort = getattr(self, "_abort_for_keepalive_recover", False)
+                    if (
+                        not self._is_running
+                        or self._abort_current_item_for_tune
+                        or ka_abort
+                        or resume_seek is not None
+                    ):
+                        if self._abort_current_item_for_tune:
+                            self._abort_current_item_for_tune = False
+                        if ka_abort:
+                            self._abort_for_keepalive_recover = False
+                        if resume_seek is not None and resume_seek > 0:
+                            archive_tune_seek_seconds = resume_seek
+                            self._clock_join_offset = 0.0
+                            played_this_pass = 0.0
+                            pass_started = _stream_time.monotonic()
+                            resume_same = True
+                            break
+                        if ka_abort:
+                            return False, True, None
+                        break
+                    played_this_pass = _stream_time.monotonic() - pass_started
+                    sent = True
+                    self._broadcast_to_clients(chunk)
+                if resume_same:
+                    continue
+                return sent, False, None
+            except Exception as exc:
+                if is_ffmpeg_stall_error(exc):
+                    played_total = (
+                        max(archive_tune_seek_seconds, getattr(self, "_clock_join_offset", 0.0))
+                        + played_this_pass
+                    )
+                    seek = stall_resume_seek_seconds(played_total, item_duration)
+                    if seek is None:
+                        self._last_item_eof_complete = True
+                        if guide_aligned_tune:
+                            self._direct_stream_fallback = False
+                        _agent_debug_log(
+                            hypothesis_id="H1",
+                            location=f"channel_manager.py:{label}_stall_eof_complete",
+                            message="ffmpeg stall at EOF treated as complete",
+                            data={
+                                "channel": str(self.channel_number),
+                                "title": (media_item.title or "")[:80],
+                                "clients": int(self._client_count),
+                                "played_sec": round(played_total, 1),
+                                "duration_sec": item_duration,
+                                "exc": str(exc)[:160],
+                            },
+                        )
+                        logger.warning(
+                            "Channel %s: %s archive.org FFmpeg EOF stall for %s "
+                            "(played=%.0fs duration=%.0fs clients=%s); treating as complete and advancing",
+                            self.channel_number,
+                            label,
+                            media_item.title[:60],
+                            played_total,
+                            item_duration,
+                            self._client_count,
+                        )
+                        return True, False, None
+                    if seek > 0 and resume_left > 0:
+                        resume_left -= 1
+                        archive_tune_seek_seconds = float(seek)
+                        self._clock_join_offset = 0.0
+                        played_this_pass = 0.0
+                        pass_started = _stream_time.monotonic()
+                        _agent_debug_log(
+                            hypothesis_id="H1",
+                            location=f"channel_manager.py:{label}_stall_resume",
+                            message="ffmpeg stall seek resume same episode",
+                            data={
+                                "channel": str(self.channel_number),
+                                "title": (media_item.title or "")[:80],
+                                "clients": int(self._client_count),
+                                "played_sec": round(played_total, 1),
+                                "duration_sec": item_duration,
+                                "resume_seek": round(float(seek), 1),
+                                "resumes_left": resume_left,
+                                "exc": str(exc)[:160],
+                            },
+                        )
+                        logger.warning(
+                            "Channel %s: %s archive.org FFmpeg stall for %s "
+                            "(played=%.0fs duration=%.0fs clients=%s); seeking to %.0fs",
+                            self.channel_number,
+                            label,
+                            media_item.title[:60],
+                            played_total,
+                            item_duration,
+                            self._client_count,
+                            float(seek),
+                        )
+                        continue
+                    stall_failed = True
+                    sent = False
+                    _agent_debug_log(
+                        hypothesis_id="H1",
+                        location=f"channel_manager.py:{label}_stall_advance",
+                        message="ffmpeg stall advance no seek resume",
+                        data={
+                            "channel": str(self.channel_number),
+                            "title": (media_item.title or "")[:80],
+                            "clients": int(self._client_count),
+                            "played_sec": round(played_total, 1),
+                            "duration_sec": item_duration,
+                            "exc": str(exc)[:160],
+                        },
+                    )
+                    logger.warning(
+                        "Channel %s: %s archive.org FFmpeg stall for %s "
+                        "(played=%.0fs duration=%.0fs clients=%s); advancing",
+                        self.channel_number,
+                        label,
+                        media_item.title[:60],
+                        played_total,
+                        item_duration,
+                        self._client_count,
+                    )
+                    return False, stall_failed, exc
+                return sent, False, exc
+
+
+    async def _prime_upcoming_item(self, current_index: int) -> None:
+        """Start upcoming items so a boundary is not a cold CDN open.
+
+        Primes forward until ~_PRIME_LEAD_SECONDS of airtime is covered (at least
+        the next item, at most _PRIME_MAX_ITEMS). With a tuner connected the start
+        uses the boundary-prime gate so it is not deferred behind prefetch limits.
+
+        Archive under tune-only buffer cannot use full downloads
+        (``source_downloads_enabled`` is false); prime those with
+        ``ensure_ring_buffer`` so YouTube→Archive handoffs open from a local
+        partial instead of a cold CDN (soak mini-soak-20261204-185717).
+        """
+        from streamtv.cache import get_runtime
+        from streamtv.cache.playback_mode import ring_buffer_max_bytes, tune_only_buffering
+
+        cache_manager, download_queue = get_runtime()
+        if download_queue is None:
+            return
+        last = min(current_index + 1 + _PRIME_MAX_ITEMS, len(self._schedule_items))
+        covered = 0.0
+        short_run_left = 0
+        try:
+            from streamtv.scheduling.playlist_hygiene import (
+                HygieneItem,
+                short_run_prime_count,
+            )
+
+            upcoming_hygiene = []
+            for nxt in range(current_index + 1, last):
+                media = self._schedule_items[nxt].get("media_item")
+                if media is None:
+                    continue
+                upcoming_hygiene.append(
+                    HygieneItem(
+                        source_id=str(getattr(media, "source_id", "") or ""),
+                        source=str(
+                            getattr(
+                                getattr(media, "source", None),
+                                "value",
+                                getattr(media, "source", ""),
+                            )
+                        ),
+                        duration=float(getattr(media, "duration", 0) or 0),
+                    )
+                )
+            short_run_left = short_run_prime_count(
+                upcoming_hygiene, max_items=_PRIME_MAX_ITEMS
+            )
+        except Exception:
+            short_run_left = 0
+        for nxt in range(current_index + 1, last):
+            if covered >= _PRIME_LEAD_SECONDS and short_run_left <= 0:
+                break
+            media = self._schedule_items[nxt].get("media_item")
+            if media is None or not getattr(media, "source_id", None):
+                continue
+            dur = max(float(getattr(media, "duration", 0) or 0), 0.0)
+            covered += dur
+            if short_run_left > 0:
+                short_run_left -= 1
+            if cache_manager and cache_manager.get_cached_path(media.source_id):
+                continue
+            # Ring partials also count as primed for Archive tune-only.
+            if (
+                cache_manager
+                and media.source == StreamSource.ARCHIVE_ORG
+                and cache_manager.get_buffer_path(
+                    media.source_id, int(ring_buffer_max_bytes() * 0.25)
+                )
+            ):
+                continue
+            try:
+                if media.source == StreamSource.ARCHIVE_ORG and tune_only_buffering():
+                    await download_queue.ensure_ring_buffer(
+                        media, ring_buffer_max_bytes()
+                    )
+                elif media.source in (StreamSource.YOUTUBE, StreamSource.ARCHIVE_ORG):
+                    await download_queue.ensure_download_started(
+                        media, boundary_prime=self._client_count > 0
+                    )
+                    await download_queue.prioritize(media)
+            except Exception as exc:
+                logger.debug(
+                    "Channel %s: prime upcoming %s failed: %s",
+                    self.channel_number,
+                    media.source_id,
+                    exc,
+                )
+
     async def _stream_item_to_clients(self, media_item: MediaItem) -> bool:
         """Transcode one schedule item and broadcast chunks. Returns True if any data sent."""
         from streamtv.cache.playback_mode import direct_stream_first, playback_mode, tune_only_buffering
@@ -625,6 +1210,69 @@ class ChannelStream:
                 or (direct_stream_first() and not tune_only_buffering())
             )
         )
+        if (
+            archive_direct
+            and media_item.source == StreamSource.ARCHIVE_ORG
+            and self._client_count > 0
+            and getattr(media_item, "source_id", None)
+        ):
+            from streamtv.cache import get_runtime
+            import time as _handoff_time
+
+            _cache_manager, _download_queue = get_runtime()
+            min_bytes = int(config.cache.stream_buffer_mb * 1024 * 1024)
+            _sid = media_item.source_id
+            _ring_head = getattr(_download_queue, "ring_head", None)
+            _ring_pending = getattr(_download_queue, "ring_head_pending", None)
+
+            def _archive_local_ready() -> bool:
+                if callable(_ring_head) and _ring_head(_sid) is not None:
+                    return True
+                return bool(
+                    _cache_manager is not None
+                    and (
+                        _cache_manager.get_cached_path(_sid)
+                        or _cache_manager.get_buffer_path(_sid, min_bytes)
+                    )
+                )
+
+            local = _archive_local_ready()
+            warm_head_pending = bool(
+                not local and callable(_ring_pending) and _ring_pending(_sid)
+            )
+            if not local and _download_queue is not None:
+                from streamtv.cache.playback_mode import ring_buffer_max_bytes
+
+                await _download_queue.ensure_ring_buffer(
+                    media_item, ring_buffer_max_bytes()
+                )
+                await _download_queue.ensure_download_started(media_item, on_air=True)
+            ring_started = bool(callable(_ring_pending) and _ring_pending(_sid))
+            _handoff_wait = self._archive_handoff_wait_sec(warm_head_pending)
+            deadline = _handoff_time.monotonic() + _handoff_wait
+            while not local and _handoff_time.monotonic() < deadline and self._is_running:
+                if _archive_local_ready():
+                    local = True
+                    break
+                if ring_started and not _ring_pending(_sid):
+                    # Ring finished without a playable head (moov at tail).
+                    break
+                self._broadcast_to_clients(keepalive_chunk())
+                await asyncio.sleep(0.5)
+            if local:
+                archive_direct = False
+                logger.info(
+                    "Channel %s: archive handoff using local partial for %s",
+                    self.channel_number,
+                    media_item.title[:60],
+                )
+            else:
+                logger.info(
+                    "Channel %s: archive handoff CDN rescue after %.0fs for %s",
+                    self.channel_number,
+                    _handoff_wait,
+                    media_item.title[:60],
+                )
         guide_aligned_tune = (
             self._direct_stream_fallback
             and self._client_count > 0
@@ -633,21 +1281,39 @@ class ChannelStream:
         allow_direct = guide_aligned_tune or archive_direct
         sent = False
         tune_priority = self._client_count > 0
+        clock_join_seconds = self._take_clock_join_seconds()
         archive_tune_seek_seconds = self._consume_archive_tune_seek_seconds(
             eligible=guide_aligned_tune or self._direct_stream_fallback
         )
 
+        yt_cdn_fallback = False
         if playback_mode() == "buffer" and getattr(media_item, "source_id", None):
             from streamtv.cache import get_runtime
+            from streamtv.cache.playback_buffer import youtube_full_cache_cdn_fallback_enabled
+            from streamtv.cache.playback_mode import youtube_full_cache_enabled
 
             cache_manager, download_queue = get_runtime()
             if cache_manager and download_queue:
+                boundary_wait = None
+                if (
+                    getattr(self, "_boundary_handoff", False)
+                    and media_item.source == StreamSource.YOUTUBE
+                    and self._client_count > 0
+                    and not cache_manager.get_cached_path(media_item.source_id)
+                ):
+                    # youtube_full_cache: keep the 60s tune wait so on-air
+                    # download_now can finish. Clipping to 5s forced CDN
+                    # fallback + keepalive gaps (1031/2000.2 soak).
+                    # Non-full-cache still uses a short handoff.
+                    if not youtube_full_cache_enabled():
+                        boundary_wait = 5.0
                 ready = await wait_for_playback_buffer(
                     media_item,
                     cache_manager,
                     download_queue,
                     channel_number=self.channel_number,
                     tuner_active=self._client_count > 0,
+                    max_wait_seconds=boundary_wait,
                     on_wait_tick=(
                         lambda: self._broadcast_to_clients(keepalive_chunk())
                         if self._client_count > 0
@@ -657,100 +1323,100 @@ class ChannelStream:
                 )
                 if not ready:
                     return False
+                if (
+                    media_item.source == StreamSource.YOUTUBE
+                    and self._client_count > 0
+                    and youtube_full_cache_enabled()
+                    and youtube_full_cache_cdn_fallback_enabled()
+                    and not cache_manager.get_cached_path(media_item.source_id)
+                ):
+                    yt_cdn_fallback = True
 
         stall_failed = False
         if allow_direct:
+            sent, stall_failed, direct_exc = await self._stream_archive_with_stall_recovery(
+                media_item,
+                allow_direct_archive=True,
+                tune_priority=tune_priority,
+                archive_tune_seek_seconds=archive_tune_seek_seconds,
+                guide_aligned_tune=guide_aligned_tune,
+                label="direct",
+            )
+            if stall_failed and self._client_count > 0:
+                return False
+            if direct_exc is not None and not stall_failed:
+                logger.warning(
+                    f"Channel {self.channel_number}: direct archive.org failed for "
+                    f"{media_item.title[:60]}, waiting for cache: {direct_exc}"
+                )
+
+        elif media_item.source == StreamSource.ARCHIVE_ORG:
+            sent, stall_failed, arch_exc = await self._stream_archive_with_stall_recovery(
+                media_item,
+                allow_direct_archive=archive_direct,
+                tune_priority=tune_priority,
+                archive_tune_seek_seconds=archive_tune_seek_seconds,
+                guide_aligned_tune=guide_aligned_tune,
+                label="cached",
+            )
+            if stall_failed and self._client_count > 0:
+                return False
+            if arch_exc is not None and not stall_failed:
+                raise arch_exc
+        else:
             import time as _stream_time
 
             item_duration = float(getattr(media_item, "duration", 0) or 0)
             played_this_pass = 0.0
             pass_started = _stream_time.monotonic()
-            # Mid-item stall: resume same episode at played offset (2 attempts);
-            # at >=90% of duration treat as finished and advance.
-            resume_left = _STALL_RESUME_ATTEMPTS
-            while True:
-                try:
-                    async for chunk in self.streamer._stream_single_item(
-                        media_item,
-                        self.channel_number,
-                        allow_direct_archive=True,
-                        tune_priority=tune_priority,
-                        archive_tune_seek_seconds=archive_tune_seek_seconds,
-                    ):
-                        if not self._is_running or self._abort_current_item_for_tune:
-                            if self._abort_current_item_for_tune:
-                                self._abort_current_item_for_tune = False
-                            break
-                        played_this_pass = _stream_time.monotonic() - pass_started
-                        sent = True
-                        self._broadcast_to_clients(chunk)
-                except Exception as direct_exc:
-                    # Mid-stream stall often already sent chunks; treating that as
-                    # success caused hold_partial + keepalive-only → Plex Can't play.
-                    if is_ffmpeg_stall_error(direct_exc):
-                        played_total = archive_tune_seek_seconds + played_this_pass
-                        seek = stall_resume_seek_seconds(played_total, item_duration)
-                        if seek is not None and seek > 0 and resume_left > 0:
-                            resume_left -= 1
-                            archive_tune_seek_seconds = float(seek)
-                            played_this_pass = 0.0
-                            pass_started = _stream_time.monotonic()
-                            logger.warning(
-                                "Channel %s: direct archive.org FFmpeg stall for %s "
-                                "(played=%.0fs duration=%.0fs clients=%s); seeking to %.0fs",
-                                self.channel_number,
-                                media_item.title[:60],
-                                played_total,
-                                item_duration,
-                                self._client_count,
-                                float(seek),
-                            )
-                            continue
-                        stall_failed = True
-                        sent = False
+            try:
+                from streamtv.streaming.cold_open import cold_open_priority
+
+                cold_open_priority.set(self._ffmpeg_start_is_priority())
+                async for chunk in self.streamer._stream_single_item(
+                    media_item,
+                    self.channel_number,
+                    allow_direct_archive=False,
+                    tune_priority=tune_priority,
+                    allow_youtube_cdn_fallback=yt_cdn_fallback,
+                    **({"tune_seek_seconds": clock_join_seconds} if clock_join_seconds > 0 else {}),
+                ):
+                    if not self._is_running or self._abort_current_item_for_tune:
+                        if self._abort_current_item_for_tune:
+                            self._abort_current_item_for_tune = False
+                        break
+                    played_this_pass = _stream_time.monotonic() - pass_started
+                    sent = True
+                    self._broadcast_to_clients(chunk)
+            except Exception as other_exc:
+                if is_ffmpeg_stall_error(other_exc):
+                    played_total = clock_join_seconds + played_this_pass
+                    seek = stall_resume_seek_seconds(played_total, item_duration)
+                    if seek is None:
+                        self._last_item_eof_complete = True
                         logger.warning(
-                            "Channel %s: direct archive.org FFmpeg stall for %s "
-                            "(played=%.0fs duration=%.0fs clients=%s); advancing",
+                            "Channel %s: %s FFmpeg EOF stall for %s "
+                            "(played=%.0fs duration=%.0fs clients=%s); treating as complete and advancing",
                             self.channel_number,
+                            getattr(media_item.source, "value", media_item.source),
                             media_item.title[:60],
                             played_total,
                             item_duration,
                             self._client_count,
                         )
-                        if self._client_count > 0:
-                            return False
+                        return True
                     logger.warning(
-                        f"Channel {self.channel_number}: direct archive.org failed for "
-                        f"{media_item.title[:60]}, waiting for cache: {direct_exc}"
+                        "Channel %s: %s FFmpeg stall for %s "
+                        "(played=%.0fs duration=%.0fs clients=%s); advancing",
+                        self.channel_number,
+                        getattr(media_item.source, "value", media_item.source),
+                        media_item.title[:60],
+                        played_this_pass,
+                        item_duration,
+                        self._client_count,
                     )
-                    break
-                break
-
-        elif media_item.source == StreamSource.ARCHIVE_ORG:
-            async for chunk in self.streamer._stream_single_item(
-                media_item,
-                self.channel_number,
-                allow_direct_archive=archive_direct,
-                tune_priority=tune_priority,
-                archive_tune_seek_seconds=archive_tune_seek_seconds,
-            ):
-                if not self._is_running or self._abort_current_item_for_tune:
-                    if self._abort_current_item_for_tune:
-                        self._abort_current_item_for_tune = False
-                    break
-                sent = True
-                self._broadcast_to_clients(chunk)
-        else:
-            async for chunk in self.streamer._stream_single_item(
-                media_item,
-                self.channel_number,
-                allow_direct_archive=False,
-                tune_priority=tune_priority,
-            ):
-                if not self._is_running:
-                    break
-                sent = True
-                self._broadcast_to_clients(chunk)
+                    return False
+                raise
 
         if sent:
             if guide_aligned_tune:
@@ -792,7 +1458,6 @@ class ChannelStream:
             await download_queue.ensure_download_started(media_item)
         logged_waiting = False
         import time as _time
-        from streamtv.config import config
 
         # Guide-aligned tune: hold EPG item until cache fills (large movies may take minutes).
         # Stall handoff: short cap — long keepalive-only waits → Plex Can't play this.
@@ -831,32 +1496,20 @@ class ChannelStream:
                     f"Channel {self.channel_number}: tuner connected during cache wait; "
                     f"starting archive.org stream for {media_item.title[:60]}"
                 )
-                try:
-                    async for chunk in self.streamer._stream_single_item(
-                        media_item,
-                        self.channel_number,
-                        allow_direct_archive=True,
-                        tune_priority=True,
-                        archive_tune_seek_seconds=archive_tune_seek_seconds,
-                    ):
-                        if not self._is_running or self._abort_current_item_for_tune:
-                            if self._abort_current_item_for_tune:
-                                self._abort_current_item_for_tune = False
-                            break
-                        sent = True
-                        self._broadcast_to_clients(chunk)
-                except Exception as direct_exc:
-                    if is_ffmpeg_stall_error(direct_exc):
-                        stall_failed = True
-                        sent = False
-                        wait_deadline = min(wait_deadline, _time.monotonic() + handoff)
-                        logger.warning(
-                            "Channel %s: tune-time FFmpeg stall for %s; stall handoff",
-                            self.channel_number,
-                            media_item.title[:60],
-                        )
-                        if self._client_count > 0:
-                            return False
+                sent, tune_stalled, direct_exc = await self._stream_archive_with_stall_recovery(
+                    media_item,
+                    allow_direct_archive=True,
+                    tune_priority=True,
+                    archive_tune_seek_seconds=archive_tune_seek_seconds,
+                    guide_aligned_tune=True,
+                    label="tune",
+                )
+                if tune_stalled:
+                    stall_failed = True
+                    wait_deadline = min(wait_deadline, _time.monotonic() + handoff)
+                    if self._client_count > 0:
+                        return False
+                elif direct_exc is not None:
                     logger.warning(
                         f"Channel {self.channel_number}: tune-time archive.org stream "
                         f"failed for {media_item.title[:60]}: {direct_exc}"
@@ -879,6 +1532,16 @@ class ChannelStream:
                         media_item.title[:60],
                         handoff,
                     )
+                    _agent_debug_log(
+                        hypothesis_id="H2",
+                        location="channel_manager.py:stall_cache_wait_exhausted",
+                        message="stall handoff cache wait exhausted",
+                        data={
+                            "channel": str(self.channel_number),
+                            "handoff_sec": handoff,
+                            "title": (media_item.title or "")[:80],
+                        },
+                    )
                     return False
                 if not logged_waiting:
                     logger.info(
@@ -894,18 +1557,18 @@ class ChannelStream:
                 media_item.source_id, min_buffer_bytes
             ):
                 self._direct_stream_fallback = False
-                async for chunk in self.streamer._stream_single_item(
+                sent, cache_stalled, cache_exc = await self._stream_archive_with_stall_recovery(
                     media_item,
-                    self.channel_number,
+                    allow_direct_archive=False,
                     tune_priority=tune_priority,
                     archive_tune_seek_seconds=archive_tune_seek_seconds,
-                ):
-                    if not self._is_running or self._abort_current_item_for_tune:
-                        if self._abort_current_item_for_tune:
-                            self._abort_current_item_for_tune = False
-                        break
-                    sent = True
-                    self._broadcast_to_clients(chunk)
+                    guide_aligned_tune=guide_aligned_tune,
+                    label="cache_ready",
+                )
+                if cache_stalled:
+                    return False
+                if cache_exc is not None:
+                    raise cache_exc
                 return sent
             elif has_clients:
                 self._broadcast_to_clients(keepalive_chunk())
@@ -1147,6 +1810,10 @@ class ChannelStream:
             
             # Register this client
             self._client_queues.append(client_queue)
+            if self._client_count <= 0:
+                import time as _held_time
+
+                self._held_since_mono = _held_time.monotonic()
             self._client_count += 1
             try:
                 client_queue.put_nowait(keepalive_chunk())
@@ -1173,7 +1840,12 @@ class ChannelStream:
                         min_lag=3,
                     )
                 )
-            asyncio.create_task(self._jump_to_cached_item_for_tune())
+        # Populate guide index + archive tune seek BEFORE waking idle playout
+        # so FFmpeg spawns once at the exact guide offset (no double-spawn).
+        try:
+            await self._jump_to_cached_item_for_tune()
+        finally:
+            self._client_wake_event.set()
         
         # Stream from the broadcast queue
         first_yield = True
@@ -1181,14 +1853,20 @@ class ChannelStream:
             while self._is_running:
                 try:
                     chunk = await asyncio.wait_for(client_queue.get(), timeout=2.0)
+                    if chunk and not is_keepalive_chunk(chunk):
+                        self._client_silence_since = None
                     if first_yield:
                         first_yield = False
                     yield chunk
                 except asyncio.TimeoutError:
-                    # Check if still running
                     if not self._is_running:
                         break
-                    # Continue waiting
+                    import time as _silence_time
+                    if getattr(self, "_client_silence_since", None) is None:
+                        self._client_silence_since = _silence_time.monotonic()
+                    if self._keepalive_recover_ready():
+                        self._maybe_schedule_keepalive_recovery()
+                    yield keepalive_chunk()
                     continue
         finally:
             # Client disconnected
@@ -1196,7 +1874,24 @@ class ChannelStream:
                 if client_queue in self._client_queues:
                     self._client_queues.remove(client_queue)
                 self._client_count -= 1
-                logger.debug(f"Client disconnected from channel {self.channel_number} (remaining clients: {self._client_count})")
+                remaining = self._client_count
+                logger.debug(
+                    f"Client disconnected from channel {self.channel_number} "
+                    f"(remaining clients: {remaining})"
+                )
+                # Tune-only: stop mid-item FFmpeg when the last tuner leaves.
+                # Cold-tune sweeps otherwise leave dozens of ghost -re processes
+                # that starve watched channels (ship hang-gate regressions).
+                if remaining <= 0:
+                    self._held_since_mono = None
+                    from streamtv.cache.playback_mode import tune_only_buffering
+
+                    if tune_only_buffering():
+                        self._abort_current_item_for_tune = True
+                        logger.info(
+                            "Channel %s: last client left (tune-only); aborting current item",
+                            self.channel_number,
+                        )
     
     def _persist_playout_anchor(
         self,
@@ -1211,19 +1906,28 @@ class ChannelStream:
             playback_pos = db_session.query(ChannelPlaybackPosition).filter(
                 ChannelPlaybackPosition.channel_id == self.channel_id
             ).first()
+            now = utc_now_naive()
+            item_start = self._current_item_start_time or now
+            elapsed = 0
+            if self._current_item_start_time is not None:
+                elapsed = max(0, int((now - self._current_item_start_time).total_seconds()))
             if not playback_pos:
                 playback_pos = ChannelPlaybackPosition(
                     channel_id=self.channel_id,
                     channel_number=self.channel_number,
                     playout_start_time=self._playout_start_time,
                     last_item_index=item_index,
-                    last_position_update=utc_now_naive(),
+                    last_position_update=now,
+                    current_item_start_time=item_start,
+                    elapsed_seconds_in_item=elapsed,
                 )
                 db_session.add(playback_pos)
             else:
                 playback_pos.playout_start_time = self._playout_start_time
                 playback_pos.last_item_index = item_index
-                playback_pos.last_position_update = utc_now_naive()
+                playback_pos.last_position_update = now
+                playback_pos.current_item_start_time = item_start
+                playback_pos.elapsed_seconds_in_item = elapsed
             if media_id is not None:
                 playback_pos.last_item_media_id = media_id
             db_session.commit()
@@ -1551,9 +2255,16 @@ class ChannelStream:
             playout_start = start_position.get('playout_start_time', self._playout_start_time)
             logger.info(f"Channel {self.channel_number} CONTINUOUS timeline: {hours}h {minutes}m elapsed from playout start ({playout_start}), position in cycle: {cycle_hours}h {cycle_minutes}m, starting from item {start_index}/{len(self._schedule_items)} (cycle duration: {total_duration/3600:.1f}h)")
 
+            boot_start = await self._guide_item_start_time(start_index)
             async with self._timeline_lock:
                 self._current_item_index = start_index
-                self._current_item_start_time = utc_now_naive()
+                self._current_item_start_time = boot_start
+
+            if self._clock_join_awaiting_schedule and self._schedule_items:
+                self._clock_join_awaiting_schedule = False
+                await self._jump_to_cached_item_for_tune()
+                if self._forced_item_index is not None:
+                    start_index = self._forced_item_index
             
             resume_sid = _item_source_id(self._schedule_items, start_index)
             resume_keep = {resume_sid} if resume_sid else None
@@ -1599,9 +2310,16 @@ class ChannelStream:
                     from streamtv.cache.playback_mode import tune_only_buffering as _tune_only
 
                     if _tune_only() and self._client_count == 0:
-                        await asyncio.sleep(15.0)
+                        self._client_wake_event.clear()
+                        if self._client_count == 0 and self._is_running:
+                            try:
+                                await asyncio.wait_for(self._client_wake_event.wait(), timeout=15.0)
+                            except asyncio.TimeoutError:
+                                pass
                         if not self._is_running:
                             break
+                        if self._client_count > 0:
+                            continue
                         pos = await self._get_current_position()
                         guide_idx = int(pos.get("item_index", 0))
                         if guide_idx >= len(self._schedule_items):
@@ -1621,9 +2339,10 @@ class ChannelStream:
                             media_at = None
                             if 0 <= idx < len(self._schedule_items):
                                 media_at = self._schedule_items[idx].get("media_item")
+                            catch_start = await self._guide_item_start_time(idx)
                             async with self._timeline_lock:
                                 self._current_item_index = idx
-                                self._current_item_start_time = utc_now_naive()
+                                self._current_item_start_time = catch_start
                             save_db = self.db_session_factory()
                             try:
                                 self._persist_playout_anchor(
@@ -1692,13 +2411,38 @@ class ChannelStream:
                         break
 
                     if _defer_youtube_playout_until_tuner(media_item, self._client_count):
-                        await asyncio.sleep(5.0)
+                        self._client_wake_event.clear()
+                        if self._client_count == 0 and self._is_running:
+                            try:
+                                await asyncio.wait_for(self._client_wake_event.wait(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                pass
                         continue
                     
-                    # Update timeline position using system time
+                    # Update timeline position using system time.
+                    # A clock join starts mid-item, so the on-air start stays
+                    # the wall-clock start. Otherwise the guide jumps to now.
+                    join_back = 0.0
+                    if clock_join_enabled(self.channel_number):
+                        join_back = max(0.0, float(self._pending_clock_join_seconds or 0.0))
+                    if join_back <= 0:
+                        # Booting or starting the wall-clock item mid-program
+                        # must not move the guide start to now.
+                        try:
+                            guide_pos = await self._get_current_position()
+                            if int(guide_pos.get("item_index", -1)) == idx:
+                                join_back = max(
+                                    0.0,
+                                    float(guide_pos.get("cycle_position", 0))
+                                    - float(guide_pos.get("current_item_start", 0)),
+                                )
+                        except Exception:
+                            join_back = 0.0
                     async with self._timeline_lock:
                         self._current_item_index = idx
-                        self._current_item_start_time = utc_now_naive()  # Use system time
+                        self._current_item_start_time = utc_now_naive() - timedelta(
+                            seconds=join_back
+                        )
                     
                     # Save position at every item start so a restart resumes the
                     # current item (every-5 cadence replayed up to 5 items after
@@ -1740,6 +2484,7 @@ class ChannelStream:
                             tuner_active=self._client_count > 0,
                             extra_keep_source_ids=playing_keep,
                         )
+                    await self._prime_upcoming_item(idx)
 
                     try:
                         pos = await self._get_current_position()
@@ -1748,9 +2493,40 @@ class ChannelStream:
                     except Exception:
                         pass
 
+                    self._last_item_eof_complete = False
+                    self._abort_current_item_for_tune = False
+                    prev = getattr(self, "_last_played_media", None)
+                    self._boundary_handoff = prev is not None and self._client_count > 0
+                    if self._boundary_handoff:
+                        nxt_hit = False
+                        if getattr(media_item, "source_id", None):
+                            from streamtv.cache import get_runtime
+
+                            _cm, _ = get_runtime()
+                            if _cm and _cm.get_cached_path(media_item.source_id):
+                                nxt_hit = True
+                        logger.info(
+                            "Channel %s: boundary %s -> %s cache_hit=%s title=%s",
+                            self.channel_number,
+                            getattr(getattr(prev, "source", None), "value", getattr(prev, "source", "?")),
+                            getattr(media_item.source, "value", media_item.source),
+                            nxt_hit,
+                            (media_item.title or "")[:60],
+                        )
                     _stream_started = utc_now_naive()
+                    import time as _item_time
+                    self._last_payload_mono = _item_time.monotonic()
+                    self._item_stream_started_mono = _item_time.monotonic()
+                    self._playout_keepalive_since = None
+                    self._item_payload_seen = False
+                    self._client_silence_since = None
+                    self._keepalive_resume_requested = False
+                    self._abort_for_keepalive_recover = False
                     try:
                         streamed = await self._stream_item_to_clients(media_item)
+                        if streamed:
+                            self._last_played_media = media_item
+                            clear_resolve_failure(self.channel_number)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -1759,13 +2535,19 @@ class ChannelStream:
                             f"({media_item.title[:60] if media_item else 'unknown'}) "
                             f"for channel {self.channel_number}: {e}"
                         )
+                        note_resolve_failure(
+                            self.channel_number,
+                            media_item.title if media_item else None,
+                        )
                         streamed = False
 
                     if streamed and getattr(media_item, "source_id", None):
                         from streamtv.cache.playback_mode import tune_only_buffering
                         from streamtv.cache import get_runtime
 
-                        if tune_only_buffering():
+                        # Item aborted because the last viewer left is still on
+                        # air; keep its ring head so a re-tune opens locally.
+                        if tune_only_buffering() and self._client_count > 0:
                             cache_manager, _ = get_runtime()
                             if cache_manager:
                                 cache_manager.release_ring_buffer(
@@ -1843,7 +2625,7 @@ class ChannelStream:
                         guide_idx = int(pos.get("item_index", idx))
                         _stream_elapsed = (
                             utc_now_naive() - _stream_started
-                        ).total_seconds()
+                        ).total_seconds() + float(self._clock_join_offset or 0.0)
                         _slot_dur = item_duration(self._schedule_items[idx])
                         _complete_threshold = max(15, int(_slot_dur * 0.85))
                         if idx > guide_idx:
@@ -1852,12 +2634,20 @@ class ChannelStream:
                         elif not streamed:
                             idx += 1
                             _resync_action = "advance_on_fail"
-                        elif _stream_elapsed >= _complete_threshold:
-                            # Near-full play: advance one item only (never skip
-                            # multiple slots to catch wall-clock guide).
+                        elif _stream_elapsed >= _complete_threshold or getattr(self, "_last_item_eof_complete", False):
+                            # Near-full play or EOF stall after >=90% of duration:
+                            # advance one item only (never skip multiple slots).
                             idx += 1
                             _resync_action = "advance_after_complete"
-                            remaining = max(0, int(_slot_dur) - int(_stream_elapsed))
+                            remaining = (
+                                max(0, int(_slot_dur) - int(_stream_elapsed))
+                                if _stream_elapsed >= _complete_threshold
+                                else 0
+                            )
+                            if self._clock_join_offset > 0:
+                                # Joined mid-item on the clock: the timeline is
+                                # already right, so never shift it afterwards.
+                                remaining = 0
                             if remaining > 0 and self._playout_start_time:
                                 self._playout_start_time = (
                                     self._playout_start_time

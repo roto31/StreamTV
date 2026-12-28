@@ -55,6 +55,14 @@ async def lifespan(app: FastAPI):
     logger.info("LIFESPAN: Starting lifespan function...")
     logger.info("Initializing StreamTV...")
 
+    from streamtv.utils.ca_bundle import ensure_ca_bundle
+
+    ca_status = ensure_ca_bundle()
+    if ca_status.ok:
+        logger.info("HTTPS CA bundle: %s", ca_status.detail)
+    else:
+        logger.warning("HTTPS CA bundle: %s", ca_status.detail)
+
     # Core dependency freshness (non-fatal, log-only) — Issue 73
     try:
         from streamtv.utils.dependency_freshness import log_freshness_at_startup
@@ -208,7 +216,7 @@ async def lifespan(app: FastAPI):
                 ready, reason = cache_volume_status(config.cache.cache_directory)
                 if not ready:
                     logger.error(
-                        "CACHE RETRY: TunarrRAM/cache still unavailable (%s) — "
+                        "CACHE RETRY: cache volume still unavailable (%s) — "
                         "next try in %.0fs",
                         reason,
                         interval,
@@ -245,11 +253,25 @@ async def lifespan(app: FastAPI):
         app.state.download_queue = None
         app.state.download_scheduler = None
 
+    tunarr_sync_task = None
+    try:
+        from streamtv.addons.tunarr_remote import schedule_sync_loop
+
+        tunarr_sync_task = asyncio.create_task(schedule_sync_loop())
+        app.state.tunarr_sync_task = tunarr_sync_task
+        logger.info("tunarr-remote: schedule sync loop started")
+    except Exception as tunarr_exc:
+        logger.warning("tunarr-remote: schedule sync loop failed to start: %s", tunarr_exc)
+
     logger.info(f"StreamTV started on {config.server.host}:{config.server.port}")
     yield
     
     # Shutdown
     logger.info("Shutting down StreamTV...")
+    tunarr_sync = getattr(app.state, "tunarr_sync_task", None)
+    if tunarr_sync is not None:
+        tunarr_sync.cancel()
+        await asyncio.gather(tunarr_sync, return_exceptions=True)
     try:
         from streamtv.backup.scheduler import stop_scheduler
 
@@ -428,25 +450,22 @@ if config.hdhomerun.enabled:
         Default: no YouTube wait-phase hold (was causing Apple TV spinner/black
         while cold full-cache downloads deferred). Opt-in:
         STREAMTV_PLEX_VIDEO_HOLD_YOUTUBE=1. Full native re-hold remains
-        STREAMTV_PLEX_VIDEO_HOLD_NATIVE=1. Archive CDN-first stays unwrapped
-        unless allowlisted in STREAMTV_PLEX_VIDEO_HOLD_ARCHIVE_CHANNELS.
+        STREAMTV_PLEX_VIDEO_HOLD_NATIVE=1. Archive CDN-first wraps when the
+        on-air item has exact geometry and a matching hold asset.
         """
         from .hdhomerun.api import stream_channel
         from .tuners.video_hold import (
-            maybe_wrap_archive_wait_hold,
             maybe_wrap_mpegts_hold,
-            maybe_wrap_youtube_wait_hold,
+            maybe_wrap_wait_hold_async,
         )
         import os
 
         response = await stream_channel(channel_number, request, db)
         native = os.environ.get("STREAMTV_PLEX_VIDEO_HOLD_NATIVE", "0").strip().lower()
         if native in ("1", "true", "yes", "on"):
-            return maybe_wrap_mpegts_hold(response)
-        wrapped = maybe_wrap_youtube_wait_hold(response, channel_number, db)
-        if wrapped is not response:
-            return wrapped
-        return maybe_wrap_archive_wait_hold(response, channel_number, db)
+            return maybe_wrap_mpegts_hold(response, channel_number=channel_number)
+        # Probe/encode work runs in a thread with a budget (never blocks the loop).
+        return await maybe_wrap_wait_hold_async(response, channel_number, db)
 
 # Setup templates with auto-escaping enabled for XSS protection
 templates_dir = Path(__file__).parent / "templates"
@@ -637,7 +656,10 @@ async def playlists_page(request: Request):
 async def settings_index_page(request: Request):
     """Settings overview hub"""
     if templates:
-        return templates.TemplateResponse(request, "settings.html")
+        from .addons import ai_ops
+
+        ai_ops_available = (ai_ops.package_dir() / "main.py").is_file() or ai_ops.app_bundle_path().is_dir()
+        return templates.TemplateResponse(request, "settings.html", {"ai_ops_available": ai_ops_available})
     return HTMLResponse("<h1>Settings</h1><p>Templates not available.</p>")
 
 
@@ -667,6 +689,26 @@ async def settings_updates_page(request: Request):
         return templates.TemplateResponse(request, "settings_updates.html")
     return HTMLResponse(
         "<h1>Updates</h1><p>Templates not available. Use API at /api/updates/status</p>"
+    )
+
+
+@app.get("/settings/tunarr-remote", response_class=HTMLResponse, operation_id="settings_tunarr_remote_page")
+async def settings_tunarr_remote_page(request: Request):
+    """Tunarr Remote Streams: finite programs, item URLs, and XMLTV."""
+    if templates:
+        return templates.TemplateResponse(request, "settings_tunarr_remote.html")
+    return HTMLResponse(
+        "<h1>Tunarr Remote Streams</h1><p>Templates not available. Use API at /api/addons/tunarr-remote/channels</p>"
+    )
+
+
+@app.get("/settings/ai-ops", response_class=HTMLResponse, operation_id="settings_ai_ops_page")
+async def settings_ai_ops_page(request: Request):
+    """Optional AI Ops add-on (observe MCP + future signed app)."""
+    if templates:
+        return templates.TemplateResponse(request, "settings_ai_ops.html")
+    return HTMLResponse(
+        "<h1>AI Ops</h1><p>Templates not available. Use API at /api/addons/ai-ops/status</p>"
     )
 
 
@@ -830,10 +872,14 @@ async def health(request: Request):
     """Simple health check endpoint - use /api/health/detailed for comprehensive check"""
     from .utils.clock import utc_now_naive
     discovery = getattr(request.app.state, "hdhr_discovery", None)
+    from .streaming.loop_lag import loop_lag_monitor
+    import time as _health_time
+
     payload = {
         "status": "healthy",
         "timestamp": utc_now_naive().isoformat(),
         "device_id": config.hdhomerun.device_id,
+        "loop_paused_recent": loop_lag_monitor.paused_within(_health_time.monotonic(), 30.0),
     }
     if discovery is not None:
         payload["hdhr_discovery"] = discovery.status

@@ -1549,8 +1549,6 @@ async def stream_media(
                 source = StreamSource.YOUTUBE
             elif 'archive.org' in media_item.url:
                 source = StreamSource.ARCHIVE_ORG
-            elif 'plex://' in media_item.url or '/library/metadata/' in media_item.url:
-                source = StreamSource.PLEX
             else:
                 source = StreamSource.UNKNOWN
         
@@ -1634,9 +1632,6 @@ async def stream_media(
                     content_type = "video/webm"
                 else:
                     content_type = "video/mp4"
-            elif source == StreamSource.PLEX:
-                # Plex typically serves MP4 or MKV, default to MP4
-                content_type = "video/mp4"
             else:
                 content_type = "video/mp4"
         

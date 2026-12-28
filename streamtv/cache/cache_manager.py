@@ -461,7 +461,12 @@ class CacheManager:
                 )
                 return
             if existing and existing.status == CacheStatus.FAILED:
-                if is_terminal_failure(existing.failure_class):
+                daily_retry_due = (
+                    existing.failure_class == "unavailable"
+                    and existing.retry_after is not None
+                    and existing.retry_after <= utc_now_naive()
+                )
+                if is_terminal_failure(existing.failure_class) and not daily_retry_due:
                     logger.debug(
                         f"Sticky terminal failure, not re-queuing: "
                         f"{media_item.source_id} ({existing.failure_class})"
@@ -642,6 +647,49 @@ class CacheManager:
                     f"Off-schedule cache eviction ({reason}): "
                     f"removed {count} entries "
                     f"(keeping {len(keep_source_ids)} source_id(s))"
+                )
+        finally:
+            db.close()
+        return count
+
+    def ready_bytes(self) -> int:
+        """Bytes currently counted against cache.max_size_gb."""
+        db = self.db_session_factory()
+        try:
+            return self._total_size_bytes(db)
+        finally:
+            db.close()
+
+    def over_cap(self) -> bool:
+        return self.ready_bytes() >= self.max_size_bytes
+
+    def evict_unpinned_ready(self) -> int:
+        """Delete READY files no channel has pinned as current or next.
+
+        Refuses to run when nothing is pinned, so a restart cannot wipe the cache
+        before channels republish their wall-clock windows.
+        """
+        pinned = self.pinned_source_ids()
+        if not pinned:
+            return 0
+        db = self.db_session_factory()
+        count = 0
+        try:
+            rows = (
+                db.query(CachedMedia)
+                .filter(CachedMedia.status == CacheStatus.READY)
+                .all()
+            )
+            for row in rows:
+                if row.source_id in pinned:
+                    continue
+                self._evict_row(db, row)
+                count += 1
+            if count:
+                db.commit()
+                logger.info(
+                    "Schedule cache cleanup: removed %s file(s) no channel is on or next",
+                    count,
                 )
         finally:
             db.close()

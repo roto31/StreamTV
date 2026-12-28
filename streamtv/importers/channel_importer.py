@@ -14,6 +14,7 @@ from ..database.models import (
 )
 from ..streaming import StreamManager
 from ..validation import YAMLValidator, ValidationError
+from ..validation.stream_url_guard import ensure_stream_url_safe
 from .stream_metadata import (
     build_stream_meta_data,
     resolve_media_title,
@@ -122,6 +123,7 @@ class ChannelImporter:
         url = stream_data.get('url')
         if not url:
             raise ValueError("Stream data missing 'url' field")
+        ensure_stream_url_safe(url)
         
         # Check if media item already exists
         existing = self.db.query(MediaItem).filter(MediaItem.url == url).first()
@@ -160,79 +162,35 @@ class ChannelImporter:
         # Determine source
         source_str = stream_data.get('source', '').lower()
         if source_str == 'plex' or 'plex://' in url:
-            source = StreamSource.PLEX
+            raise ValueError(
+                f"Plex library streams are retired and cannot be imported: {url}"
+            )
+        elif source_str == 'pbs' or 'pbs.org' in url or 'pbskids.org' in url:
+            raise ValueError(
+                f"PBS streams are retired and cannot be imported: {url}"
+            )
         elif 'youtube' in source_str or 'youtu.be' in url or 'youtube.com' in url:
             source = StreamSource.YOUTUBE
         elif 'archive' in source_str or 'archive.org' in url:
             source = StreamSource.ARCHIVE_ORG
-        elif source_str == 'pbs' or 'pbs.org' in url or 'pbskids.org' in url:
-            source = StreamSource.PBS
         else:
             source = StreamSource.YOUTUBE  # Default
         
         # Extract source ID
         source_id = ""
-        if source == StreamSource.PLEX:
-            # Extract rating key from Plex URL
-            plex_rating_key = stream_data.get('plex_rating_key')
-            if plex_rating_key:
-                source_id = str(plex_rating_key)
-            else:
-                # Try to extract from URL
-                match = re.search(r'/library/metadata/(\d+)', url)
-                if match:
-                    source_id = match.group(1)
-                else:
-                    source_id = url
         
-        # For Plex sources, fetch full metadata from Plex API
         title = resolve_media_title(stream_data)
         description = stream_data.get('description', '')
         duration = self.parse_duration(stream_data.get('runtime'))
         thumbnail = stream_data.get('thumbnail')
         
-        if source == StreamSource.PLEX and self.stream_manager and self.stream_manager.plex_adapter:
-            try:
-                plex_info = await self.stream_manager.plex_adapter.get_media_info(url)
-                if plex_info:
-                    # Use Plex metadata if available
-                    if plex_info.get('title'):
-                        title = plex_info['title']
-                    if plex_info.get('summary'):
-                        description = plex_info['summary']
-                    if plex_info.get('duration'):
-                        duration = plex_info['duration']
-                    
-                    # Format thumbnail URL - make it absolute if it's a relative path
-                    if plex_info.get('thumb'):
-                        thumb_path = plex_info['thumb']
-                        if thumb_path.startswith('/'):
-                            # Relative path - make it absolute using Plex base URL
-                            if self.stream_manager.plex_adapter.base_url:
-                                thumbnail = f"{self.stream_manager.plex_adapter.base_url}{thumb_path}?X-Plex-Token={self.stream_manager.plex_adapter.token or ''}"
-                            else:
-                                thumbnail = thumb_path
-                        elif thumb_path.startswith('http'):
-                            # Already absolute
-                            thumbnail = thumb_path
-                        else:
-                            # Relative path without leading slash
-                            if self.stream_manager.plex_adapter.base_url:
-                                thumbnail = f"{self.stream_manager.plex_adapter.base_url}/{thumb_path}?X-Plex-Token={self.stream_manager.plex_adapter.token or ''}"
-                            else:
-                                thumbnail = thumb_path
-                    
-                    logger.debug(f"  Fetched Plex metadata for {title[:50]}")
-            except Exception as e:
-                logger.warning(f"  Could not fetch Plex metadata for {url}: {e}. Using YAML data.")
-        
-        # Fallback to YAML data if Plex metadata fetch failed
+        # Fallback to YAML data if title is missing
         if not title or title == 'Untitled':
             title = stream_data.get('id', 'Media Item')
 
         meta_json = build_stream_meta_data(stream_data, channel_name=channel_name)
         
-        # Parse duration from YAML if not set from Plex
+        # Parse duration from YAML if not set
         if not duration:
             duration = self.parse_duration(stream_data.get('runtime'))
 
@@ -261,7 +219,7 @@ class ChannelImporter:
                     f"  Fetched Archive.org duration {duration}s for {title[:50]}"
                 )
         
-        # Extract source ID for non-Plex sources
+        # Extract source ID
         if source == StreamSource.YOUTUBE:
             match = re.search(r'(?:v=|\/)([0-9A-Za-z_-]{11}).*', url)
             if match:
@@ -274,9 +232,6 @@ class ChannelImporter:
                 from ..streaming.archive_org_playback import archive_org_source_id
 
                 source_id = archive_org_source_id(url)
-        elif source == StreamSource.PBS:
-            yaml_id = stream_data.get("id")
-            source_id = str(yaml_id) if yaml_id else url
         
         # Create media item
         media_item = MediaItem(

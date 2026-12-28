@@ -21,10 +21,10 @@ from .export_api import router as export_router
 from .ffmpeg_profiles import router as ffmpeg_profiles_router
 from .cache import router as cache_router
 from .builder import router as builder_router
-from .plex_library import router as plex_library_router
 from .backup import router as backup_router
 from .setup import router as setup_router
 from .updates import router as updates_router
+from .addons import router as addons_router
 
 api_router = APIRouter(prefix="/api")
 
@@ -44,10 +44,10 @@ api_router.include_router(export_router, tags=["Export"])
 api_router.include_router(ffmpeg_profiles_router, tags=["FFmpeg Profiles"])
 api_router.include_router(cache_router, tags=["Cache"])
 api_router.include_router(builder_router, tags=["Channel Builder"])
-api_router.include_router(plex_library_router, tags=["Plex Library"])
 api_router.include_router(backup_router, tags=["Backup"])
 api_router.include_router(setup_router, tags=["Setup"])
 api_router.include_router(updates_router, tags=["Updates"])
+api_router.include_router(addons_router, tags=["Add-ons"])
 
 # IPTV router is separate (no /api prefix)
 iptv_router_instance = iptv_router

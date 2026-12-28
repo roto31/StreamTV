@@ -19,7 +19,7 @@ def test_patch_media_not_found() -> None:
 def test_create_media_from_url_mock() -> None:
     client = TestClient(app)
     mock_info = {
-        "title": "PBS Test",
+        "title": "YouTube Test",
         "duration": 3600,
         "description": "desc",
     }
@@ -30,12 +30,12 @@ def test_create_media_from_url_mock() -> None:
     ):
         with patch(
             "streamtv.api.media.stream_manager.detect_source",
-            return_value=StreamSource.PBS,
+            return_value=StreamSource.YOUTUBE,
         ):
             resp = client.post(
                 "/api/media",
-                json={"url": "https://www.pbs.org/show/nature/"},
+                json={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
     assert resp.status_code in (200, 201)
     body = resp.json()
-    assert body.get("source") == "pbs" or "pbs" in str(body.get("url", "")).lower()
+    assert body.get("source") == "youtube" or "youtube" in str(body.get("url", "")).lower()

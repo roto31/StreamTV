@@ -5,12 +5,15 @@ Mirrors TunarrTube's split of 429 / sign-in-required / unavailable vs transient.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 
 from .clock import utc_now_naive
+
+logger = logging.getLogger(__name__)
 
 # Sticky until operator POST /api/cache/items/{id}/retry
 TERMINAL_CLASSES = frozenset({"auth_required", "unavailable", "no_playable_file"})
@@ -30,6 +33,14 @@ _SIGN_IN = re.compile(
     re.I,
 )
 _AUTH_HTTP = re.compile(r"\bHTTP\s*(401|403)\b|status[_\s]*(401|403)|unauthorized|forbidden", re.I)
+# Owner disabled playback on other sites. Often temporary, so retry daily
+# instead of never (approved 2026-12-27).
+_EMBED_BLOCKED = re.compile(r"Playback on other websites has been disabled", re.I)
+EMBED_BLOCKED_RETRY_SEC = 24 * 3600
+# Per-item bot-check retry; matches youtube.rate_limit_backoff_min default.
+BOT_CHECK_RETRY_SEC = 300.0
+# After a cookie-file switch the next attempt should not wait out a full hour.
+ACCOUNT_SWITCH_RETRY_SEC = 15.0
 _UNAVAILABLE = re.compile(
     r"\bprivate\b|\bunavailable\b|\bdeleted\b|\bremoved\b|"
     r"Video unavailable|This video is not available|has been removed",
@@ -81,12 +92,46 @@ def classify_download_error(
     """
     text = (message or "").strip() or "Download failed"
     now = utc_now_naive()
+    from streamtv.youtube.request_budget import looks_bot_check, looks_rate_limited, youtube_budget
+
+    # Bot-check is a per-item challenge, not a fleet 429. Handle it before
+    # _SIGN_IN, which would otherwise mark it auth_required.
+    if looks_bot_check(text):
+        return ClassifiedDownloadError(
+            failure_class="transient",
+            message=text[:1024],
+            retry_after=now + timedelta(seconds=_bot_check_retry_seconds()),
+        )
+
+    if source == "youtube" and http_status is None:
+        # The downloader only recognises some limit messages; pause on the rest here.
+        if looks_rate_limited(text):
+            paused = youtube_budget().note_rate_limited(rate_limit_cooldown_seconds)
+            retry_for = (
+                rate_limit_cooldown_seconds if paused else ACCOUNT_SWITCH_RETRY_SEC
+            )
+            return ClassifiedDownloadError(
+                failure_class="rate_limited",
+                message=text[:1024],
+                retry_after=now + timedelta(seconds=max(1.0, retry_for)),
+            )
 
     if http_status == 429 or _RATE_LIMIT.search(text):
+        remaining = youtube_budget().cooldown_remaining()
+        if remaining > 0:
+            retry_for = remaining
+        else:
+            from streamtv.youtube.accounts import fallback_ready
+
+            retry_for = (
+                ACCOUNT_SWITCH_RETRY_SEC
+                if fallback_ready()
+                else rate_limit_cooldown_seconds
+            )
         return ClassifiedDownloadError(
             failure_class="rate_limited",
             message=text[:1024],
-            retry_after=now + timedelta(seconds=max(1.0, rate_limit_cooldown_seconds)),
+            retry_after=now + timedelta(seconds=max(1.0, retry_for)),
         )
     if http_status in (401, 403) or _AUTH_HTTP.search(text):
         # Prefer auth over generic "cookies" in yt-dlp hints when status is clear
@@ -98,6 +143,13 @@ def classify_download_error(
         return ClassifiedDownloadError(
             failure_class="auth_required",
             message=text[:1024],
+        )
+    if _EMBED_BLOCKED.search(text):
+        # A retryable class, so the cache manager re-queues it after retry_after.
+        return ClassifiedDownloadError(
+            failure_class="transient",
+            message=text[:1024],
+            retry_after=now + timedelta(seconds=EMBED_BLOCKED_RETRY_SEC),
         )
     if _UNAVAILABLE.search(text):
         return ClassifiedDownloadError(
@@ -139,3 +191,15 @@ def may_auto_requeue(
     if retry_after is not None and retry_after > clock:
         return False
     return True
+
+
+def _bot_check_retry_seconds() -> float:
+    """Seconds until a bot-check item may be retried. Does not pause the fleet."""
+    try:
+        from streamtv.config import config
+
+        raw = getattr(config.youtube, "rate_limit_backoff_min", BOT_CHECK_RETRY_SEC)
+        return max(1.0, float(raw or BOT_CHECK_RETRY_SEC))
+    except (AttributeError, ImportError, TypeError, ValueError) as exc:
+        logger.warning("YouTube bot-check retry: config unavailable, using %.0fs: %s", BOT_CHECK_RETRY_SEC, exc)
+        return BOT_CHECK_RETRY_SEC

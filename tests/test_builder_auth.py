@@ -13,8 +13,6 @@ from streamtv.builder.cookie_io import (
     import_pbs_cookies_from_downloads,
     write_netscape_cookies,
 )
-from streamtv.builder.models import BuilderDraft, ChannelInfo
-from streamtv.builder.pbs_defaults import apply_pbs_source_defaults
 from streamtv.builder.playwright_auth import PLAYWRIGHT_INSTALL_HINT, PlaywrightAuthError
 
 
@@ -51,14 +49,6 @@ def test_import_pbs_cookies_from_downloads(tmp_path: Path, monkeypatch: pytest.M
     out = import_pbs_cookies_from_downloads(source=src, dest=dest, backup=False)
     assert out == dest
     assert dest.read_text(encoding="utf-8").startswith("# Netscape")
-
-
-def test_apply_pbs_source_defaults() -> None:
-    draft = BuilderDraft(channel=ChannelInfo(number="2319", name="Nature"))
-    updated = apply_pbs_source_defaults(draft)
-    assert updated.pbs_filter_full_episodes is True
-    assert updated.pbs_min_episode_seconds == 300
-    assert updated.channel.playout_mode == "continuous"
 
 
 def test_auth_status_defaults() -> None:

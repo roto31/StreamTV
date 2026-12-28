@@ -32,18 +32,6 @@ CASES = {
                        "can_copy_video": False, "can_copy_audio": True},
         "source": "ARCHIVE_ORG",
     },
-    "pbs_drm_hls": {
-        "url": "https://lls.pbs.org/live/stream.m3u8",
-        "codec_info": {"video_codec": "h264", "audio_codec": "aac",
-                       "can_copy_video": True, "can_copy_audio": True},
-        "source": "PBS",
-    },
-    "plex_copy": {
-        "url": "http://192.0.2.1:32400/library/metadata/1/file.mp4",
-        "codec_info": {"video_codec": "h264", "audio_codec": "aac",
-                       "can_copy_video": True, "can_copy_audio": True},
-        "source": "PLEX",
-    },
 }
 
 

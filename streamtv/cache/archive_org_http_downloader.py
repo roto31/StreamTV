@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Optional
 
 import httpx
 
 from ..config import config
+from ..utils.mp4_layout import HEAD_SCAN_BYTES, read_mp4_head_layout, scan_mp4_head
+from .playback_mode import archive_ring_cap_bytes
 
 if TYPE_CHECKING:
     from ..streaming.archive_org_adapter import ArchiveOrgAdapter
@@ -23,6 +25,10 @@ logger = logging.getLogger(__name__)
 _MAX_RETRIES = 3
 _INITIAL_BACKOFF_SECONDS = 60.0
 _MAX_BACKOFF_SECONDS = 1800.0
+_HTTP_PARTIAL_CONTENT = 206
+_HTTP_RANGE_NOT_SATISFIABLE = 416
+# streaming.chunk_size can be 1 KiB; continuation reads must not throttle the CDN.
+_CONTINUATION_CHUNK_BYTES = 256 * 1024
 
 _FORMAT_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "mp4": (".mp4", ".MP4"),
@@ -341,15 +347,9 @@ class ArchiveOrgHttpDownloader:
         if max_bytes <= 0:
             return None
         fmt = format_preference or config.cache.download_strategy.format_preference
-        filename: Optional[str] = None
-
-        if url_or_identifier.startswith("http"):
-            identifier = self._adapter.extract_identifier(url_or_identifier)
-            filename = self._adapter.extract_filename(url_or_identifier)
-            if not identifier:
-                return None
-        else:
-            identifier = url_or_identifier
+        identifier, filename = self._split_ring_source(url_or_identifier)
+        if not identifier:
+            return None
 
         dest_dir = self._dest_dir(identifier, filename)
         async with self._semaphore:
@@ -366,19 +366,10 @@ class ArchiveOrgHttpDownloader:
         filename: Optional[str],
         max_bytes: int,
     ) -> Optional[Path]:
-        if filename:
-            selected_name = filename
-        else:
-            item_info = await self._adapter.get_item_info(identifier)
-            video_files = item_info.get("video_files", [])
-            if not video_files:
-                return None
-            selected = self._select_video_file(video_files, fmt)
-            if not selected:
-                return None
-            selected_name = selected["name"]
+        selected_name = await self._select_ring_name(identifier, fmt, filename)
+        if not selected_name:
+            return None
 
-        stream_url = await self._adapter.get_stream_url(identifier, selected_name)
         safe_name = selected_name.replace("/", "__")
 
         if filename:
@@ -396,9 +387,15 @@ class ArchiveOrgHttpDownloader:
         )
 
         resume_offset = part_path.stat().st_size if part_path.exists() else 0
-        if resume_offset >= max_bytes:
+        cap = max_bytes
+        if resume_offset > 0:
+            layout = read_mp4_head_layout(part_path)
+            if layout is not None and layout.faststart:
+                cap = archive_ring_cap_bytes(layout.moov_end)
+        if resume_offset >= cap:
             return part_path
 
+        stream_url = await self._adapter.get_stream_url(identifier, selected_name)
         headers: dict[str, str] = {}
         if resume_offset > 0:
             headers["Range"] = f"bytes={resume_offset}-"
@@ -416,9 +413,12 @@ class ArchiveOrgHttpDownloader:
                 follow_redirects=True,
                 timeout=timeout,
             ) as response:
+                if response.status_code == _HTTP_RANGE_NOT_SATISFIABLE and resume_offset > 0:
+                    # The earlier ring already holds the whole (short) file.
+                    return part_path
                 response.raise_for_status()
-                written = await self._write_stream(
-                    response, part_path, resume_offset, max_bytes=max_bytes
+                cap = await self._write_ring_stream(
+                    response, part_path, resume_offset, cap
                 )
         finally:
             await client.aclose()
@@ -426,11 +426,103 @@ class ArchiveOrgHttpDownloader:
         if part_path.exists() and part_path.stat().st_size > 0:
             logger.info(
                 f"Ring buffer: {identifier} → {part_path.name} "
-                f"({part_path.stat().st_size / 1024 / 1024:.1f} MB cap {max_bytes / 1024 / 1024:.1f} MB)"
+                f"({part_path.stat().st_size / 1024 / 1024:.1f} MB cap {cap / 1024 / 1024:.1f} MB)"
             )
             return part_path
         part_path.unlink(missing_ok=True)
         return None
+
+    @staticmethod
+    async def _write_ring_stream(
+        response: httpx.Response,
+        part_path: Path,
+        resume_offset: int,
+        cap: int,
+    ) -> int:
+        """Write up to ``cap`` bytes, growing it to cover a front moov; returns the cap used."""
+        mode = "ab" if resume_offset > 0 else "wb"
+        written = resume_offset
+        head = bytearray()
+        decided = resume_offset > 0
+        with part_path.open(mode) as handle:
+            async for chunk in response.aiter_bytes(
+                chunk_size=config.streaming.chunk_size
+            ):
+                handle.write(chunk)
+                written += len(chunk)
+                if not decided:
+                    head.extend(chunk[: HEAD_SCAN_BYTES - len(head)])
+                    layout = scan_mp4_head(bytes(head))
+                    decided = layout is not None or len(head) >= HEAD_SCAN_BYTES
+                    if layout is not None and layout.faststart:
+                        cap = archive_ring_cap_bytes(layout.moov_end)
+                if written >= cap:
+                    break
+        return cap
+
+    async def iter_from_offset(
+        self,
+        url_or_identifier: str,
+        offset: int,
+        format_preference: Optional[str] = None,
+    ) -> AsyncIterator[bytes]:
+        """Yield the origin file from byte ``offset`` (continuation after a local ring head)."""
+        fmt = format_preference or config.cache.download_strategy.format_preference
+        identifier, filename = self._split_ring_source(url_or_identifier)
+        if not identifier:
+            return
+        selected_name = await self._select_ring_name(identifier, fmt, filename)
+        if not selected_name:
+            return
+        stream_url = await self._adapter.get_stream_url(identifier, selected_name)
+        client = await self._adapter._ensure_authenticated()
+        try:
+            timeout = httpx.Timeout(
+                config.cache.download_timeout_seconds,
+                connect=30.0,
+            )
+            async with client.stream(
+                "GET",
+                stream_url,
+                headers={"Range": f"bytes={offset}-"},
+                follow_redirects=True,
+                timeout=timeout,
+            ) as response:
+                if response.status_code == _HTTP_RANGE_NOT_SATISFIABLE:
+                    return
+                response.raise_for_status()
+                if offset > 0 and response.status_code != _HTTP_PARTIAL_CONTENT:
+                    raise RuntimeError(
+                        f"origin ignored Range (HTTP {response.status_code}) for {identifier}"
+                    )
+                async for chunk in response.aiter_bytes(
+                    chunk_size=_CONTINUATION_CHUNK_BYTES
+                ):
+                    yield chunk
+        finally:
+            await client.aclose()
+
+    def _split_ring_source(
+        self, url_or_identifier: str
+    ) -> tuple[Optional[str], Optional[str]]:
+        if url_or_identifier.startswith("http"):
+            return (
+                self._adapter.extract_identifier(url_or_identifier),
+                self._adapter.extract_filename(url_or_identifier),
+            )
+        return url_or_identifier, None
+
+    async def _select_ring_name(
+        self, identifier: str, fmt: str, filename: Optional[str]
+    ) -> Optional[str]:
+        if filename:
+            return filename
+        item_info = await self._adapter.get_item_info(identifier)
+        video_files = item_info.get("video_files", [])
+        if not video_files:
+            return None
+        selected = self._select_video_file(video_files, fmt)
+        return selected["name"] if selected else None
 
     def _select_video_file(
         self, video_files: list[dict], fmt: str

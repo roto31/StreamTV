@@ -8,6 +8,7 @@ from streamtv.validation.playout_guards import (
     URL_COLLAPSE_USER_WARNING,
     choose_url_twin_winner,
     normalize_stream_url_for_dedupe,
+    _duration_seconds,
     validate_archive_stream_urls,
     validate_duplicate_stream_urls,
     validate_schedule_program_diversity,
@@ -115,6 +116,67 @@ def test_allows_diverse_daypart_reuse() -> None:
     }
     report = validate_schedule_program_diversity(schedule, channel_label="1965")
     assert report.ok, report.errors
+
+
+def _pad_schedule(pad_seconds: int, segments: int = 10) -> dict:
+    """Segments separated by a fixed-length `content:` pad slot."""
+    items = []
+    for i in range(segments):
+        items.append({"all": f"seg{i}"})
+        items.append({"duration": pad_seconds_to_clock(pad_seconds), "content": "ads_breaks"})
+    return {
+        "content": [{"key": f"seg{i}", "collection": f"C{i}"} for i in range(segments)]
+        + [{"key": "ads_breaks", "collection": "Breaks"}],
+        "sequence": [{"key": "mn98-channel", "items": items}],
+    }
+
+
+def pad_seconds_to_clock(seconds: int) -> str:
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def _segment_streams(segments: int = 10, runtime: str = "PT3H") -> list[dict]:
+    return [{"collection": f"C{i}", "runtime": runtime} for i in range(segments)]
+
+
+def test_short_pads_between_long_segments_pass_on_airtime() -> None:
+    """Half the slots are pads, but 6 minute pads are ~3% of airtime."""
+    schedule = _pad_schedule(6 * 60)
+    report = validate_schedule_program_diversity(
+        schedule, channel_label="2022", streams=_segment_streams()
+    )
+    assert report.ok, report.errors
+
+
+def test_pad_slot_share_still_fails_without_stream_runtimes() -> None:
+    """No runtimes known: fall back to counting slots (Issue 69 behaviour)."""
+    report = validate_schedule_program_diversity(
+        _pad_schedule(6 * 60), channel_label="2022"
+    )
+    assert not report.ok
+    assert any("overuses" in e and "ads_breaks" in e for e in report.errors)
+
+
+def test_long_pads_still_fail_on_airtime() -> None:
+    """Pads that really dominate airtime are still rejected."""
+    report = validate_schedule_program_diversity(
+        _pad_schedule(3 * 3600),
+        channel_label="2022",
+        streams=_segment_streams(runtime="PT1H"),
+    )
+    assert not report.ok
+    assert any("of airtime" in e and "ads_breaks" in e for e in report.errors)
+
+
+def test_duration_seconds_parses_iso_and_clock() -> None:
+    assert _duration_seconds("PT5H4M56S") == 18296
+    assert _duration_seconds("PT59M") == 3540
+    assert _duration_seconds("PT30S") == 30
+    assert _duration_seconds("00:06:00") == 360
+    assert _duration_seconds("PT") is None
+    assert _duration_seconds("00:00:00") is None
+    assert _duration_seconds(None) is None
+    assert _duration_seconds("soon") is None
 
 
 def test_warns_archive_stream_missing_runtime() -> None:

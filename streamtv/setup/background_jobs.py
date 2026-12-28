@@ -71,6 +71,16 @@ def _run_jobs() -> None:
         else:
             _set_job("ffprobe", "warn", "ffprobe not found")
 
+        # Before yt-dlp, whose PyPI check needs working HTTPS.
+        _set_job("ca_bundle", "running", "Checking HTTPS certificates")
+        try:
+            from streamtv.utils.ca_bundle import install_ca_bundle
+
+            ca = install_ca_bundle()
+            _set_job("ca_bundle", "done" if ca.ok else "warn", ca.detail)
+        except Exception as exc:
+            _set_job("ca_bundle", "warn", str(exc))
+
         _set_job("yt_dlp", "running", "Ensuring yt-dlp meets floor / tip")
         try:
             from streamtv.utils.dependency_freshness import ensure_yt_dlp_current

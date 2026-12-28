@@ -10,6 +10,7 @@ Wraps StreamManager with a cache lookup layer. Behavior depends on
 
 import logging
 from pathlib import Path
+from urllib.parse import quote
 
 from ..config import config
 from ..database.models import MediaItem, StreamSource
@@ -58,6 +59,7 @@ class CacheFirstStreamManager:
         force_cache: bool = False,
         *,
         tune_priority: bool = False,
+        allow_youtube_cdn_fallback: bool = False,
     ) -> str:
         """Return the best URL for playback of media_item.
 
@@ -85,36 +87,6 @@ class CacheFirstStreamManager:
             logger.info(
                 f"[CACHE HIT] {media_item.title[:60]} → {cached_path.name} (local)"
             )
-            # #region agent log
-            try:
-                import json as _json, time as _time
-                with open(
-                    "/Volumes/SSD Storage/XCode Projects/StreamTV/.cursor/debug-aded3c.log",
-                    "a",
-                    encoding="utf-8",
-                ) as _df:
-                    _df.write(
-                        _json.dumps(
-                            {
-                                "sessionId": "aded3c",
-                                "runId": "yt-403-fix",
-                                "hypothesisId": "H2",
-                                "location": "cache_first_stream_manager.py:cache_hit",
-                                "message": "playback URL is local cache",
-                                "data": {
-                                    "source": str(getattr(media_item.source, "value", media_item.source)),
-                                    "source_id": getattr(media_item, "source_id", None),
-                                    "path_kind": "local",
-                                    "yt_full": youtube_full_cache_enabled(),
-                                },
-                                "timestamp": int(_time.time() * 1000),
-                            }
-                        )
-                        + "\n"
-                    )
-            except Exception:
-                pass
-            # #endregion
             return local
 
         # ── 2. Non-cacheable source → direct stream ───────────────────
@@ -157,38 +129,20 @@ class CacheFirstStreamManager:
                 logger.info(
                     f"[CACHE HIT] {media_item.title[:60]} → {cached_path.name} (local)"
                 )
-                # #region agent log
-                try:
-                    import json as _json, time as _time
-                    with open(
-                        "/Volumes/SSD Storage/XCode Projects/StreamTV/.cursor/debug-aded3c.log",
-                        "a",
-                        encoding="utf-8",
-                    ) as _df:
-                        _df.write(
-                            _json.dumps(
-                                {
-                                    "sessionId": "aded3c",
-                                    "runId": "yt-403-fix",
-                                    "hypothesisId": "H2",
-                                    "location": "cache_first_stream_manager.py:yt_force_hit",
-                                    "message": "youtube_full_cache local hit after enqueue",
-                                    "data": {
-                                        "source_id": getattr(media_item, "source_id", None),
-                                        "path_kind": "local",
-                                    },
-                                    "timestamp": int(_time.time() * 1000),
-                                }
-                            )
-                            + "\n"
-                        )
-                except Exception:
-                    pass
-                # #endregion
                 return local
             if force_cache:
                 raise CacheNotReadyError(
                     f"YouTube content not yet cached: {media_item.source_id}"
+                )
+            if allow_youtube_cdn_fallback:
+                logger.warning(
+                    f"[YOUTUBE CDN FALLBACK] {media_item.title[:60]} "
+                    f"(tune wait timed out; streaming CDN while background cache finishes)"
+                )
+                return await self._stream.get_stream_url(
+                    media_item.url,
+                    source=media_item.source,
+                    tune_priority=tune_priority,
                 )
             logger.info(
                 f"[YOUTUBE CACHE WAIT] {media_item.title[:60]} "
@@ -203,6 +157,14 @@ class CacheFirstStreamManager:
         if direct_stream_first():
             from streamtv.cache.playback_mode import playback_mode as _pm
 
+            if _pm() == "buffer" and media_item.source == StreamSource.ARCHIVE_ORG:
+                ring_head = self._queue.ring_head(media_item.source_id)
+                if ring_head is not None:
+                    logger.info(
+                        f"[RING HEAD] {media_item.title[:60]} → {ring_head.path.name} "
+                        f"({ring_head.size / 1024 / 1024:.1f} MB local, origin continuation)"
+                    )
+                    return self._file_to_http_url(ring_head.path)
             if _pm() == "buffer":
                 min_sec = float(getattr(config.cache, "stream_buffer_seconds", 0.0) or 0.0)
                 buffered = self._cache.estimate_buffered_seconds(
@@ -222,37 +184,6 @@ class CacheFirstStreamManager:
                 f"[DIRECT] {media_item.title[:60]} "
                 f"(playback_mode={config.cache.playback_mode})"
             )
-            # #region agent log
-            try:
-                import json as _json, time as _time
-                with open(
-                    "/Volumes/SSD Storage/XCode Projects/StreamTV/.cursor/debug-aded3c.log",
-                    "a",
-                    encoding="utf-8",
-                ) as _df:
-                    _df.write(
-                        _json.dumps(
-                            {
-                                "sessionId": "aded3c",
-                                "runId": "yt-403-fix",
-                                "hypothesisId": "H2",
-                                "location": "cache_first_stream_manager.py:direct",
-                                "message": "playback URL is CDN direct",
-                                "data": {
-                                    "source": str(getattr(media_item.source, "value", media_item.source)),
-                                    "source_id": getattr(media_item, "source_id", None),
-                                    "path_kind": "cdn",
-                                    "yt_full": youtube_full_cache_enabled(),
-                                    "playback_mode": str(config.cache.playback_mode),
-                                },
-                                "timestamp": int(_time.time() * 1000),
-                            }
-                        )
-                        + "\n"
-                    )
-            except Exception:
-                pass
-            # #endregion
             return await self._stream.get_stream_url(
                 media_item.url,
                 source=media_item.source,
@@ -319,7 +250,8 @@ class CacheFirstStreamManager:
             rel = path.relative_to(self._cache.cache_dir)
         except ValueError:
             rel = path
-        return f"{self._base_url}/cache/files/{rel.as_posix()}"
+        # Archive names carry '#', '?', spaces; unquoted '#' truncates the path (404).
+        return f"{self._base_url}/cache/files/{quote(rel.as_posix(), safe='/')}"
 
 
 class CacheNotReadyError(RuntimeError):

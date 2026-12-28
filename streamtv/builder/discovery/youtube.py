@@ -59,6 +59,10 @@ def _ydl_opts(*, flat: bool = False) -> dict[str, Any]:
 
 def search_youtube(query: str, *, n: int = 10) -> list[dict[str, Any]]:
     n = max(1, min(int(n), 50))
+    from streamtv.youtube.request_budget import ON_AIR, acquire_youtube_slot
+
+    if not acquire_youtube_slot(ON_AIR):
+        return []
     with yt_dlp.YoutubeDL(_ydl_opts(flat=True)) as ydl:
         info = ydl.extract_info(f"ytsearch{n}:{query}", download=False)
     entries = (info or {}).get("entries") or []
@@ -91,6 +95,10 @@ def search_youtube(query: str, *, n: int = 10) -> list[dict[str, Any]]:
 
 def inspect_youtube_video(video_id: str) -> dict[str, Any]:
     url = f"https://www.youtube.com/watch?v={video_id}"
+    from streamtv.youtube.request_budget import ON_AIR, acquire_youtube_slot
+
+    if not acquire_youtube_slot(ON_AIR):
+        return {"id": video_id, "error": "YouTube hourly request limit reached"}
     try:
         with yt_dlp.YoutubeDL(_ydl_opts(flat=False)) as ydl:
             info = ydl.extract_info(url, download=False)

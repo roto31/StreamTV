@@ -20,11 +20,14 @@ youtube:
   extract_audio: false
   cookies_file: null  # Netscape cookies.txt for yt-dlp (auto-generated when cookies_json_file is set)
   cookies_json_file: null  # Browser JSON export (EditThisCookie, etc.)
+  fallback_cookies_file: null  # Second account cookie file for YouTube fallback
   use_authentication: false  # Set to true to enable YouTube authentication
   api_key: null  # YouTube Data API v3 key (recommended - get from https://console.cloud.google.com/apis/credentials)
   oauth_client_id: null  # Google OAuth client ID (for OAuth method)
   oauth_client_secret: null  # Google OAuth client secret (for OAuth method)
   oauth_refresh_token: null  # OAuth refresh token (auto-generated after first auth)
+  max_requests_per_hour: 127  # Shared hourly yt-dlp limit; split it across installs on one account
+  background_request_share: 0.5  # Share of that limit background caching may use
 
 archive_org:
   enabled: true
@@ -112,7 +115,7 @@ cache:
   tune_only_buffer: true      # buffer: only write RAM when a tuner is connected
   archive_org_stream_while_caching: true  # full mode only: CDN while download runs
   # Buffer mode: download YouTube VOD to cache_directory before FFmpeg (avoids googlevideo 403).
-  # Prefer true only with RAM-disk headroom + heal_tunarr_ram (≥300 Mi free).
+  # Prefer true only with SSD cache headroom (com.streamtv.ssd-cache-heal).
   youtube_full_cache: false
   # When youtube_full_cache: idle channels enqueue/prioritize the wall-clock
   # YouTube window on this interval (tune-only otherwise skips boundary prefetch).

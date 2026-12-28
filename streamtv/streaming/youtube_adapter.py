@@ -19,6 +19,8 @@ from streamtv.ffmpeg.constants import (
     youtube_stream_selector,
 )
 from streamtv.utils.clock import utc_now_naive
+from streamtv.utils.url_expiry import earliest_expire_epoch, outlives
+from streamtv.youtube.request_budget import ON_AIR, youtube_budget
 from streamtv.youtube.ydl_opts import youtube_ydl_opts
 
 from .youtube_api_client import YouTubeAPIClient
@@ -39,7 +41,8 @@ class YouTubeAdapter:
     _shared_last_request_time: Optional[float] = None
     _shared_lock = asyncio.Lock() if hasattr(asyncio, 'Lock') else None
 
-    # video_id -> (resolved, monotonic_expiry); resolved is str OR (vurl, aurl) tuple
+    # video_id -> (resolved, monotonic_expiry, url_expire_epoch|None);
+    # resolved is str OR (vurl, aurl) tuple
     _shared_url_cache: Dict[str, tuple] = {}
     
     def __init__(self, quality: str = "best", extract_audio: bool = False, cookies_file: Optional[str] = None, 
@@ -130,9 +133,12 @@ class YouTubeAdapter:
 
     def ffmpeg_cookie_header(self) -> str:
         """Netscape cookies for FFmpeg googlevideo requests (Referer + Cookie)."""
-        if not self.cookies_file:
+        from streamtv.youtube.accounts import active_cookiefile
+
+        cookies_file = active_cookiefile(self.cookies_file)
+        if not cookies_file:
             return ""
-        path = Path(self.cookies_file)
+        path = Path(cookies_file)
         if not path.is_file():
             return ""
         pairs: list[str] = []
@@ -152,11 +158,22 @@ class YouTubeAdapter:
         header = "; ".join(pairs)
         return header[:4096] if len(header) > 4096 else header
 
-    def _cached_url_get(self, video_id: str) -> Optional[Union[str, tuple]]:
+    def _cached_url_get(
+        self, video_id: str, required_seconds: float = 0.0
+    ) -> Optional[Union[str, tuple]]:
+        """Cached URL if inside its TTL and signed to outlive ``required_seconds``."""
         import time as _t
         entry = YouTubeAdapter._shared_url_cache.get(video_id)
         if entry and _t.monotonic() < entry[1]:
-            return entry[0]
+            expire_epoch = entry[2] if len(entry) > 2 else None
+            if outlives(expire_epoch, required_seconds):
+                return entry[0]
+            logger.info(
+                "YouTube cached URL for %s expires before item end "
+                "(required=%.0fs); re-resolving",
+                video_id,
+                required_seconds,
+            )
         YouTubeAdapter._shared_url_cache.pop(video_id, None)
         return None
 
@@ -167,10 +184,28 @@ class YouTubeAdapter:
         ttl = (
             YOUTUBE_URL_TTL_LIVE_SECONDS if is_live else YOUTUBE_URL_TTL_VOD_SECONDS
         )
-        YouTubeAdapter._shared_url_cache[video_id] = (url, _t.monotonic() + ttl)
+        YouTubeAdapter._shared_url_cache[video_id] = (
+            url,
+            _t.monotonic() + ttl,
+            earliest_expire_epoch(url),
+        )
     
     async def _wait_for_rate_limit(self) -> None:
         """If YouTube session is rate-limited, fail fast — never block the event loop for an hour."""
+        budget = youtube_budget()
+        shared_remaining = budget.cooldown_remaining()
+        if shared_remaining > 0:
+            raise ValueError(
+                f"YouTube rate limit active ({shared_remaining / 60:.1f} min remaining). "
+                "Skipping yt-dlp until cooldown expires."
+            )
+        if not budget.try_acquire(ON_AIR):
+            raise ValueError(
+                "YouTube hourly request budget exhausted. Skipping yt-dlp to avoid a rate limit."
+            )
+        if youtube_budget().cooldown_remaining() <= 0:
+            YouTubeAdapter._shared_rate_limited_until = None
+            return
         if not YouTubeAdapter._shared_rate_limited_until:
             return
         now = utc_now_naive()
@@ -182,6 +217,17 @@ class YouTubeAdapter:
             f"YouTube rate limit active ({remaining / 60:.1f} min remaining). "
             "Skipping yt-dlp until cooldown expires."
         )
+
+    def _record_rate_limit(self) -> bool:
+        """Switch accounts when possible. True means every caller must pause."""
+        paused = youtube_budget().note_rate_limited(self.rate_limit_delay)
+        if paused:
+            YouTubeAdapter._shared_rate_limited_until = utc_now_naive() + timedelta(
+                seconds=self.rate_limit_delay
+            )
+        else:
+            YouTubeAdapter._shared_rate_limited_until = None
+        return paused
     
     async def _apply_request_delay(self):
         """Apply delay between requests to avoid rate limiting (shared across all instances)"""
@@ -205,9 +251,14 @@ class YouTubeAdapter:
     
     def _get_video_info_sync(self, url: str) -> Dict[str, Any]:
         """Synchronous helper to get video info (runs in thread pool)"""
+        from streamtv.utils.youtube_cookies import readonly_cookiefile
+
         ydl_opts = self._build_ydl_opts()
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        with readonly_cookiefile(ydl_opts.get("cookiefile")) as ro_cookies:
+            if ro_cookies:
+                ydl_opts["cookiefile"] = ro_cookies
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
             return {
                 'id': info.get('id'),
                 'title': info.get('title'),
@@ -220,7 +271,7 @@ class YouTubeAdapter:
                 'url': url,
             }
     
-    async def get_video_info(self, url: str) -> Dict[str, Any]:
+    async def get_video_info(self, url: str, *, account_retry: bool = False) -> Dict[str, Any]:
         """Get video information without downloading (with rate limiting)"""
         # First, try to validate and get info from YouTube API if available
         if self.api_client:
@@ -285,9 +336,13 @@ class YouTubeAdapter:
             is_rate_limited = any(indicator in error_msg.lower() for indicator in rate_limit_indicators)
             
             if is_rate_limited:
-                YouTubeAdapter._shared_rate_limited_until = utc_now_naive() + timedelta(
-                    seconds=self.rate_limit_delay
-                )
+                paused = self._record_rate_limit()
+                if not paused and not account_retry:
+                    logger.warning(
+                        "YouTube rate limit detected for %s; retrying with the fallback account",
+                        url,
+                    )
+                    return await self.get_video_info(url, account_retry=True)
                 logger.error(
                     f"YouTube rate limit detected for {url}. Shared cooldown "
                     f"{self.rate_limit_delay / 60:.0f} min. Using {self.request_delay}s between requests."
@@ -330,9 +385,13 @@ class YouTubeAdapter:
             is_rate_limited = any(indicator in error_msg.lower() for indicator in rate_limit_indicators)
             
             if is_rate_limited:
-                YouTubeAdapter._shared_rate_limited_until = utc_now_naive() + timedelta(
-                    seconds=self.rate_limit_delay
-                )
+                paused = self._record_rate_limit()
+                if not paused and not account_retry:
+                    logger.warning(
+                        "YouTube rate limit detected for %s; retrying with the fallback account",
+                        url,
+                    )
+                    return await self.get_video_info(url, account_retry=True)
                 logger.error(
                     f"YouTube rate limit detected for {url}. Shared cooldown "
                     f"{self.rate_limit_delay / 60:.0f} min."
@@ -390,11 +449,16 @@ class YouTubeAdapter:
                 if cookies_file:
                     logger.debug(f"Using cookies file for stream URL extraction: {cookies_file}")
                 
+                from streamtv.utils.youtube_cookies import readonly_cookiefile
+
                 # Always use download=False to prevent any file downloads
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)  # Explicitly set download=False
-                    logger.debug(f"Successfully extracted info with format '{fmt_selector}' for {url}")
-                    break  # Success, exit the loop
+                with readonly_cookiefile(ydl_opts.get("cookiefile")) as ro_cookies:
+                    if ro_cookies:
+                        ydl_opts["cookiefile"] = ro_cookies
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)  # Explicitly set download=False
+                        logger.debug(f"Successfully extracted info with format '{fmt_selector}' for {url}")
+                        break  # Success, exit the loop
             except (DownloadError, ExtractorError) as e:
                 error_msg = str(e)
                 # Remove ANSI color codes for better matching (handle both \x1b and [ codes)
@@ -431,9 +495,14 @@ class YouTubeAdapter:
                 if cookies_file:
                     ydl_opts['cookiefile'] = cookies_file
                 
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
-                    logger.info(f"Successfully extracted info with auto-selected format for {url}")
+                from streamtv.utils.youtube_cookies import readonly_cookiefile
+
+                with readonly_cookiefile(ydl_opts.get("cookiefile")) as ro_cookies:
+                    if ro_cookies:
+                        ydl_opts["cookiefile"] = ro_cookies
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                        logger.info(f"Successfully extracted info with auto-selected format for {url}")
             except Exception as final_error:
                 error_msg_final = str(final_error)
                 # Remove ANSI codes
@@ -486,8 +555,14 @@ class YouTubeAdapter:
         *,
         tune_priority: bool = False,
         force_refresh: bool = False,
+        required_seconds: float = 0.0,
+        account_retry: bool = False,
     ) -> Union[str, tuple[str, str]]:
-        """Get direct streaming URL for YouTube video - streams only, never downloads."""
+        """Get direct streaming URL for YouTube video - streams only, never downloads.
+
+        ``required_seconds``: remaining play time the URL must outlive (signed
+        ``expire=``) to be served from cache; 0 only applies the safety margin.
+        """
         tune_timeout = 25.0 if tune_priority else 45.0
         _t0 = time.monotonic()
 
@@ -513,13 +588,16 @@ class YouTubeAdapter:
             if force_refresh:
                 YouTubeAdapter._shared_url_cache.pop(video_id, None)
             else:
-                cached = self._cached_url_get(video_id)
+                cached = self._cached_url_get(video_id, required_seconds)
                 if cached:
                     logger.debug(f"YouTube URL cache hit for {video_id}")
                     return cached
 
+        # Live tunes skip the inter-request delay, but they must still honor
+        # the shared cool-down. CDN fallback during a session limit re-arms
+        # YouTube's hour-long pause.
+        await self._wait_for_rate_limit()
         if not tune_priority:
-            await self._wait_for_rate_limit()
             await self._apply_request_delay()
         
         executor = self._tune_executor if tune_priority else self._executor
@@ -569,9 +647,20 @@ class YouTubeAdapter:
                            not is_rate_limited and 'try again later' not in error_msg.lower()
             
             if is_rate_limited:
-                YouTubeAdapter._shared_rate_limited_until = utc_now_naive() + timedelta(
-                    seconds=self.rate_limit_delay
-                )
+                paused = self._record_rate_limit()
+                if not paused and not account_retry:
+                    logger.warning(
+                        "YouTube rate limit detected for %s; retrying with the fallback account",
+                        url,
+                    )
+                    return await self.get_stream_url(
+                        url,
+                        format_id,
+                        tune_priority=tune_priority,
+                        force_refresh=True,
+                        required_seconds=required_seconds,
+                        account_retry=True,
+                    )
                 logger.error(
                     f"YouTube rate limit detected for {url}. Shared cooldown "
                     f"{self.rate_limit_delay / 60:.0f} min. Using {self.request_delay}s between requests."

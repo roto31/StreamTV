@@ -92,7 +92,7 @@ fi
 if [[ -d "${SRC_DIR}/scripts" ]]; then
   mkdir -p "${ROOT}/scripts"
   for script in install-com-streamtv-launchagent.sh install-yt-dlp-upgrade-launchagent.sh \
-      upgrade-yt-dlp-production.sh install-tunarr-ram-heal-launchagent.sh heal_tunarr_ram.sh \
+      upgrade-yt-dlp-production.sh install-streamtv-ssd-cache-heal-launchagent.sh \
       apply_public_update.sh check_core_dependency_freshness.py; do
     if [[ -f "${SRC_DIR}/scripts/${script}" ]]; then
       cp "${SRC_DIR}/scripts/${script}" "${ROOT}/scripts/${script}"
