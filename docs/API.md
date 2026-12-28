@@ -304,6 +304,19 @@ POST /api/backup/restore
 Portable zip backups (config, SQLite, channel YAML, schedules, icons, cookies).
 UI: `GET /settings/backup`. See [Backup and restore](guides/BACKUP_RESTORE.md).
 
+## Tunarr Remote Streams add-on
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/addons/tunarr-remote/status` | Tunarr reachability, mappings and guide URL |
+| GET | `/api/addons/tunarr-remote/channels` | StreamTV channels and publish state |
+| POST | `/api/addons/tunarr-remote/sync` | Dry-run (default) or publish channels to Tunarr |
+| GET | `/api/addons/tunarr-remote/xmltv.xml` | Tunarr guide with corrected decimal channel IDs |
+| GET, HEAD | `/api/addons/tunarr-remote/item/{media_item_id}` | Loopback-only proxy for login-required Archive files |
+
+`POST /sync` accepts `tunarr_url`, `channel_numbers`, `dry_run`, `mode`
+(`origin` or `live`) and `use_lan_url`. See [Tunarr Remote Streams add-on](guides/TUNARR_REMOTE_ADDON.md).
+
 ## AI Recovery / Foundation Models (retired)
 
 AI Recovery, Foundation Models, and Ollama operator APIs were **removed** from the live platform (parked under `parked/ai-recovery/`). Ops healing uses heal scripts only (stalled FFmpeg, TunarrRAM, soft deploy). See [AUTO_HEALER.md](AUTO_HEALER.md).

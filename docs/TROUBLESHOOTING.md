@@ -321,6 +321,12 @@ Install Ollama for AI-powered troubleshooting:
 4. Monitor system resources
 5. Consider database indexing improvements
 
+## Tunarr add-on and YouTube limits
+
+- `CERTIFICATE_VERIFY_FAILED`: see [HTTPS certificates](guides/FIRST_RUN_SETUP.md#https-certificates-ca-bundle).
+- Channels published to Tunarr: see the troubleshooting table in [Tunarr Remote Streams add-on](guides/TUNARR_REMOTE_ADDON.md#troubleshooting).
+- `YouTube hourly request limit reached` or `all YouTube requests paused`: see [YouTube request budget](guides/YOUTUBE_REQUEST_BUDGET.md).
+
 ## Getting Help
 
 ### Before Asking for Help

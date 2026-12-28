@@ -73,7 +73,6 @@ In-tree wiki pages live in **[wiki/](wiki/)** — same structure as the public [
 | Fleet probe protocol | [guides/FLEET_PROBE_PROTOCOL.md](guides/FLEET_PROBE_PROTOCOL.md) |
 | FFmpeg profiles | [guides/FFMPEG_PROFILES.md](guides/FFMPEG_PROFILES.md) |
 | YouTube geo-blocks | [guides/YOUTUBE_GEO_BLOCKS.md](guides/YOUTUBE_GEO_BLOCKS.md) |
-| Vimeo bedrock gate | [guides/VIMEO_BEDROCK_GATE.md](guides/VIMEO_BEDROCK_GATE.md) |
 | Lessons Learned (Issues 1–61) | [../LESSONS_LEARNED.md](../LESSONS_LEARNED.md) |
 | Channel Builder (Archive.org + YouTube) | [channel-builder.md](channel-builder.md) |
 | Schedules (YAML authority; UI read-only) | [SCHEDULES.md](SCHEDULES.md) |

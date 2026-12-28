@@ -296,6 +296,19 @@ POST /api/backup/restore
 Portable zip backups (config, SQLite, channel YAML, schedules, icons, cookies).
 UI: `GET /settings/backup`. See [Backup and restore](https://github.com/roto31/StreamTV/blob/main/docs/guides/BACKUP_RESTORE.md).
 
+## Tunarr Remote Streams add-on
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/addons/tunarr-remote/status` | Tunarr reachability, mappings and guide URL |
+| GET | `/api/addons/tunarr-remote/channels` | StreamTV channels and publish state |
+| POST | `/api/addons/tunarr-remote/sync` | Dry-run (default) or publish channels to Tunarr |
+| GET | `/api/addons/tunarr-remote/xmltv.xml` | Tunarr guide with corrected decimal channel IDs |
+| GET, HEAD | `/api/addons/tunarr-remote/item/{media_item_id}` | Loopback-only proxy for login-required Archive files |
+
+`POST /sync` accepts `tunarr_url`, `channel_numbers`, `dry_run`, `mode`
+(`origin` or `live`) and `use_lan_url`. See [Tunarr-Remote-Addon](Tunarr-Remote-Addon).
+
 ## AI Recovery / Foundation Models (retired)
 
 AI Recovery, Foundation Models, and Ollama operator APIs were **removed** from the live platform. Ops healing uses heal scripts only. See [AUTO_HEALER.md](https://github.com/roto31/StreamTV/blob/main/docs/AUTO_HEALER.md).

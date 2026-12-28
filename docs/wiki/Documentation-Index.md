@@ -79,7 +79,8 @@ Wiki Expert/Intermediate ASCII diagrams are summaries only.
 | FFmpeg profiles | [FFMPEG_PROFILES.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/FFMPEG_PROFILES.md) |
 | PBS (retired from Builder) | [PBS_PLAYWRIGHT.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/PBS_PLAYWRIGHT.md) |
 | YouTube geo-blocks | [YOUTUBE_GEO_BLOCKS.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/YOUTUBE_GEO_BLOCKS.md) |
-| Vimeo (retired from Builder) | [VIMEO_BEDROCK_GATE.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/VIMEO_BEDROCK_GATE.md) |
+| YouTube request budget | [YOUTUBE_REQUEST_BUDGET.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/YOUTUBE_REQUEST_BUDGET.md) |
+| Tunarr Remote Streams add-on | [TUNARR_REMOTE_ADDON.md](https://github.com/roto31/StreamTV/blob/main/docs/guides/TUNARR_REMOTE_ADDON.md) |
 | HDHomeRun | [HDHOMERUN.md](https://github.com/roto31/StreamTV/blob/main/docs/HDHOMERUN.md) |
 | Schedules | [SCHEDULES.md](https://github.com/roto31/StreamTV/blob/main/docs/SCHEDULES.md) |
 | Sanitization policy | [SANITIZATION_POLICY.md](https://github.com/roto31/StreamTV/blob/main/docs/SANITIZATION_POLICY.md) |

@@ -8,7 +8,7 @@ Channel Builder v2 uses a **source registry**:
 
 - **Built-in sources:** Archive.org and YouTube only
 - **Community sources:** YAML files in `data/builder_sources/`
-- **Parked (not in live Builder):** PBS, Plex, Vimeo builtins
+- **Parked (not in live Builder):** PBS, Plex builtins (Vimeo removed from the platform)
 
 Community sources can prepare channel metadata while playout adapters are developed separately.
 

@@ -21,9 +21,9 @@ Common issues with video streaming and playback in StreamTV.
 Signed googlevideo URLs can 403 mid-item. Mitigations operators use:
 
 - Keep Netscape cookies fresh; avoid stale `cookies_json_file` overwrite.
-- Prefer local TunarrRAM / cache files when `youtube_full_cache` download is pending (refuse CDN fallback while pending).
+- Prefer local SSD cache files when `youtube_full_cache` download is pending (refuse CDN fallback while pending).
 - On-tune wait can be extended (keepalive) while prioritize download completes.
-- Phase 1: full-cache is on when TunarrRAM has ≥300 Mi free + heal agent; if disk fills (`Errno 28`), set `youtube_full_cache: false` and run `scripts/heal_tunarr_ram.sh` — see [TunarrRAM recovery](../guides/TUNARRRAM_PLAYOUT_RECOVERY.md).
+- Full-cache uses `/Volumes/SSD Storage/StreamTV-media-cache`. If the volume fills, keep `com.streamtv.ssd-cache-heal` running — see [TunarrRAM retirement](../guides/TUNARRRAM_PLAYOUT_RECOVERY.md).
 
 ## Channels Won't Play
 

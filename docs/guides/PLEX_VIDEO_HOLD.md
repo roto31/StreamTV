@@ -39,10 +39,10 @@ There is no fallback hold. Warm sidecars before allowlisting; the on-air item is
 `ChannelPlaybackPosition.last_item_media_id`. The SSD cache healer never trims
 `<cache>/archive_probe/`.
 
-## TunarrRAM vs SSD
+## SSD cache
 
-- **StreamTV cache** still uses `/Volumes/TunarrRAM/streamtv-cache` (+ universal healer: **45%** / **1.7 GiB** / **300 Mi** free).
-- **external HLS/transcode** must use `~/Library/Caches/streamtv-transcode` (not TunarrRAM).
+- **StreamTV cache** uses `/Volumes/SSD Storage/StreamTV-media-cache` (`com.streamtv.ssd-cache-heal`, 30 GB cap, 15 GB free floor).
+- **external HLS/transcode** must use `~/Library/Caches/streamtv-transcode`.
 
 Set external → Settings → FFmpeg → Transcode directory, or edit
 `~/Library/Preferences/external/settings.json` `settings.ffmpeg.transcodeDirectory`,
@@ -96,6 +96,11 @@ curl -s -m 8 -o /tmp/arch_probe.ts -w 'HTTP %{http_code} size=%{size_download}\n
 program's geometry; log `video_hold: Archive wait-phase wrap … hold=640x480` then
 `spliced to upstream (… rehold=False hold=640x480)`. A `wait-phase skip … — <reason>`
 line means no matching hold (null keepalives only), never a mismatched splice.
+
+**Pass (Issue 79):** soak the Archive tune **past 3 s**. Hold loops restamp
+continuity counters and PCR/PTS/DTS. Apple TV `playbackTime` must keep moving
+after splice. HTTP 200 plus a splice log is not enough. A freeze near 1 s with
+Plex `non-existing PPS` means the hold loop jumped CC/PCR backward.
 
 ## Related
 

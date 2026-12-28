@@ -46,6 +46,8 @@ Wiki ASCII diagrams (Expert / Intermediate) are summaries only — if they disag
 - [Streaming-Resilience-Ops](Streaming-Resilience-Ops) (SSD keep-warm; Archive probe retry / keepalive heal; Phase 3 parked) · [Scripts-and-Tools](Scripts-and-Tools) (Troubleshooting UI)
 - [Archive probe retry + keepalive](https://github.com/roto31/StreamTV/blob/main/docs/guides/ARCHIVE_PROBE_RETRY_KEEPALIVE.md) (Lesson 41b diagrams)
 - [Core-Dependency-Freshness](Core-Dependency-Freshness) (yt-dlp floor / player clients)
+- [YouTube-Request-Budget](YouTube-Request-Budget) (shared hourly YouTube limit)
+- [Tunarr-Remote-Addon](Tunarr-Remote-Addon) (publish channels into Tunarr)
 - [Plex-Playback-Error-Host](Plex-Playback-Error-Host) (Issue 71–72 AAC / maintenance)
 - [Channel-Pack-GitOps](Channel-Pack-GitOps) (private promote → validate → apply)
 - [Browser `/player` preview](https://github.com/roto31/StreamTV/blob/main/docs/guides/PLAYER_PREVIEW.md)

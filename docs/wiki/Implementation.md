@@ -18,7 +18,7 @@ Canonical deep docs live under [`docs/`](https://github.com/roto31/StreamTV/tree
 
 ## Third-party inspiration (Tunarr credit)
 
-StreamTV does **not** vendor [Tunarr](https://github.com/chrisbenincasa/tunarr) source and no longer runs an external Tunarr proxy, merged guide, or library-export integration. Remaining credit is for **design inspiration** (continuous playout / RAM-cache ideas). Full attribution: root [NOTICE](https://github.com/roto31/StreamTV/blob/main/NOTICE).
+StreamTV does **not** vendor [Tunarr](https://github.com/chrisbenincasa/tunarr) source. The optional [Tunarr Remote Streams add-on](Tunarr-Remote-Addon) talks to a separately installed Tunarr over its HTTP API. Remaining credit is for **design inspiration** (continuous playout / RAM-cache ideas). Full attribution: root [NOTICE](https://github.com/roto31/StreamTV/blob/main/NOTICE).
 
 ### TunarrRAM naming
 
@@ -68,7 +68,7 @@ Primary Live TV path for Plex is HDHomeRun `/auto/v*` + MPEG-TS, not “create s
 | Project | What StreamTV has | What StreamTV is not |
 |---------|-------------------|----------------------|
 | [ErsatzTV Legacy](https://github.com/ErsatzTV/legacy) (zlib; archived/deprecated line) | Inspired schedule YAML patterns and the five directives above, reimplemented in Python under `streamtv/scheduling/` | Not a fork; not vendored ErsatzTV source |
-| [Tunarr](https://github.com/chrisbenincasa/tunarr) (zlib) | Design inspiration for continuous playout and RAM-cache ideas (Tunarr-style comments in code) | Not vendored Tunarr source; no live Tunarr HTTP client, `/tuners` proxy, or library export |
+| [Tunarr](https://github.com/chrisbenincasa/tunarr) (zlib) | Design inspiration for continuous playout and RAM-cache ideas (Tunarr-style comments in code) | Not vendored Tunarr source; the optional add-on uses Tunarr's HTTP API |
 
 Canonical acknowledgments: root [NOTICE](https://github.com/roto31/StreamTV/blob/main/NOTICE). StreamTV itself is MIT — [LICENSE](https://github.com/roto31/StreamTV/blob/main/LICENSE).
 

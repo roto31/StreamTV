@@ -7,6 +7,8 @@ Complete Plex Media Server integration documentation.
 > This page is a large historical amalgam. Prefer the linked guides when they disagree.
 > Guide data comes from `schedules/{n}.yml` → XMLTV — not from web schedule creation.
 
+To serve Plex through Tunarr instead of StreamTV's own tuner, see [Tunarr-Remote-Addon](Tunarr-Remote-Addon).
+
 ## Setup Guide
 
 # Plex API Integration - Setup Complete! ✅

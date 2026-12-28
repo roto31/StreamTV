@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **YouTube fallback account** — `youtube.fallback_cookies_file` keeps a second signed-in cookie file. When YouTube rate-limits the active account, StreamTV switches to the other file and pauses only when both accounts are limited. See [YouTube request budget](docs/guides/YOUTUBE_REQUEST_BUDGET.md).
+- **Tunarr Remote Streams add-on** — Optional add-on that publishes StreamTV channels into Tunarr as one remote program per scheduled item and keeps them in sync. Includes a Settings page, `/api/addons/tunarr-remote/*`, a guide endpoint that fixes decimal channel IDs for Plex, and `scripts/install_tunarr_addon.py`. Channels Tunarr already had are left alone. See [Tunarr add-on](docs/guides/TUNARR_REMOTE_ADDON.md).
+- **Archive relay service** — Separate loopback service (`com.streamtv.archive-relay`, port 8412) that caches MP4 indexes, resumes dropped Archive connections, reads slow Archive servers in parallel, serves cached YouTube files and strips malformed caption data from short clips. Playback continues while StreamTV restarts.
+- **HTTPS CA bundle setup** — StreamTV and the Archive relay use the `certifi` bundle when Python has no root certificates, which fixes `CERTIFICATE_VERIFY_FAILED` on python.org builds. First-run setup and the Tunarr add-on installer check it and install `certifi` when missing.
+- **Tunarr yt-dlp wrapper** — `scripts/tunarr_yt_dlp.py` resolves YouTube for Tunarr with StreamTV's clients and cookies, reuses stream URLs until they expire and shares the hourly YouTube limit.
 - **Platform reliability hygiene** — SQLite opens in WAL mode with a busy timeout; schema adds run in-process (imports no longer re-spawn migration scripts). The EPG health loop is a typed Python CLI with a thin shell wrapper for LaunchAgents. Static checks (Ruff + scoped mypy) run in CI. Troubleshooting copies of the main operator scripts under `docs/troubleshooting/scripts/` are symlinks to the canonical `scripts/` files. Superseded Lake Placid 1980 rebuild helpers live under `scripts/archive/channel-builders/`.
 - **Archive.org probe retry** — when the quick codec probe misses on large CDN files, StreamTV retries once (including a local ring buffer when available) before forcing a software encode, so verified H.264/AAC Archive items can remux instead of stalling Live TV on keepalives. See [Archive probe retry](docs/guides/ARCHIVE_PROBE_RETRY_KEEPALIVE.md).
 - **Keepalive tune heal** — periodic healer samples HDHomeRun channels; keepalive-only tunes trigger a soft channel restart. Stalled Archive FFmpeg processes are cleaned up sooner (about 90 seconds of idle CPU). Healer skips channels that already have a watching client.
@@ -20,14 +25,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Archive slow-open hold (opt-in)** — channels listed in `STREAMTV_PLEX_VIDEO_HOLD_ARCHIVE_CHANNELS` show real hold video immediately while very large Archive MP4s (index at the end of the file) open, then switch to the program. Hold resolution matches the on-air item (SD vs HD); codec probe results are cached on disk and pre-seeded by `scripts/warm_archive_probe_cache.py`. See [Archive probe retry](docs/guides/ARCHIVE_PROBE_RETRY_KEEPALIVE.md).
 - **Archive library hygiene** — probe/warm uses the same Archive login cookies as playback so gated CDN responses are not mistaken for missing files; prune/import refuse to drop items on unauthenticated 401/uncertain metadata. HEVC Archive items keep playing via software encode; production does **not** enable HEVC MPEG-TS copy / Live TV Direct Play.
 
-### Fixed
-- **Under-rate copy abort** — a copy-mode FFmpeg that only drips a few kilobytes per second no longer looks “alive” to the silence timer while Live TV stays black; StreamTV aborts and recovers that path.
-
 ### Changed
+- **YouTube download gap** — YouTube downloads and Tunarr resolves wait 12 seconds after the previous download. Tunarr origin programs keep the YouTube watch URL.
+- **YouTube request budget** — Every yt-dlp caller, including the channel builder, link resolver, connectivity test and Tunarr wrapper, now shares one locked on-disk ledger. The default limit is 127 requests per hour (`youtube.max_requests_per_hour`). See [YouTube request budget](docs/guides/YOUTUBE_REQUEST_BUDGET.md).
 - Archive.org inputs get a longer first-data budget (`STREAMTV_ARCHIVE_FIRST_CHUNK_SEC`, default 60 s) so slow-opening files are not stopped mid-open.
 - Streaming resilience / Architecture Mermaid diagrams document Archive probe escalation, stall + keepalive heal, under-rate abort, and Archive auth-aligned inventory.
 
+### Fixed
+- **YouTube rate-limit detection** — "Try again later" messages pause every YouTube caller.
+- **YouTube bot-check** — `Sign in to confirm you're not a bot` is a per-item retry. It no longer pauses every YouTube caller. Cached playback continues. See [YouTube request budget](docs/guides/YOUTUBE_REQUEST_BUDGET.md).
+- **Blocked YouTube embeds** — Videos whose owner disabled playback on other websites are retried once a day instead of staying failed.
+- **Archive stall recovery** — a mid-stream Archive stall no longer looks like a successful item. StreamTV resumes the same episode when possible, treats a finished file that only trickles bytes as a stall, and advances Live TV instead of leaving the tuner on keepalive.
+- **FFmpeg path lookup** — dashboard status and YouTube merges use the configured FFmpeg path when the process `PATH` is minimal.
+- **Under-rate copy abort** — a copy-mode FFmpeg that only drips a few kilobytes per second no longer looks “alive” to the silence timer while Live TV stays black; StreamTV aborts and recovers that path.
+
 ### Removed
+- **Vimeo** — Vimeo is no longer a Channel Builder source or a documented platform path. Builder still rejects `source: vimeo`.
 - Removed the external tuner proxy and library export integration. Docs and wiki keep Tunarr only as zlib design-inspiration credit ([NOTICE](NOTICE)); TunarrRAM remains the local RAM-disk volume name.
 
 ## [1.4.7.7] - 2026-11-25

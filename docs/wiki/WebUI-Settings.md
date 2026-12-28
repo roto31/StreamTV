@@ -2,7 +2,7 @@
 
 [WebUI](WebUI)
 
-Sidebar heading **Settings**. Transcoding opens FFmpeg Settings and FFmpeg Profiles. Source Authentication opens YouTube and Archive.org sign-in. AI Ops is opened from the Settings overview card.
+Sidebar heading **Settings**. Transcoding opens FFmpeg Settings and FFmpeg Profiles. Source Authentication opens YouTube and Archive.org sign-in. Tunarr Remote Streams and AI Ops are opened from Settings overview cards.
 
 ## Screens
 
@@ -19,6 +19,7 @@ Sidebar heading **Settings**. Transcoding opens FFmpeg Settings and FFmpeg Profi
 - [Archive.org Authentication](#archive-org-authentication)
 - [Backup & Restore](#backup--restore)
 - [Updates](#updates)
+- [Tunarr Remote Streams](#tunarr-remote-streams)
 - [AI Ops](#ai-ops)
 
 ## Overview
@@ -51,6 +52,7 @@ Numbers on the screenshot match the definition list. Arrows and text boxes mark 
 |---|---|---|---|
 | Open a settings screen | Card click | Navigates to that settings page | Sidebar Settings group reaches the same pages |
 | Optional ops | AI Ops card | Opens monitoring controls | Playout does not require AI Ops |
+| Tunarr | Tunarr Remote Streams card | Opens the Tunarr publishing page | Card sits between Updates and AI Ops; the screenshot predates it |
 
 ## Transcoding
 
@@ -409,11 +411,39 @@ Numbers on the screenshot match the definition list. Arrows and text boxes mark 
 
 If the latest-version check cannot reach the release host, the page shows the fetch error and leaves Update unavailable.
 
+## Tunarr Remote Streams
+
+**URL:** `/settings/tunarr-remote`
+
+Publishes StreamTV channels into Tunarr. Install the add-on first; see [Tunarr-Remote-Addon](Tunarr-Remote-Addon).
+
+### Controls
+
+| Item | Definition |
+|------|------------|
+| Channels | Number of enabled StreamTV channels. |
+| Guide URL for Plex | XMLTV address to give Plex when Tunarr is the DVR device. |
+| Last sync | Time of the last publish. |
+| Tunarr | Whether Tunarr answers, its version and its channel and program counts. |
+| Filter | Narrows the channel list by number or name. |
+| Channel table | Select channels. Archive, YouTube and Via relay count the items from the last publish. |
+| Tunarr URL | Address of the Tunarr server. |
+| Dry-run selected / all | Builds the lineups and reports problems without changing Tunarr. |
+| Publish selected / all | Creates or updates the channels in Tunarr. |
+
+### Function matrix
+
+| Function | Control | Result | Notes |
+|---|---|---|---|
+| Preview | Dry-run selected / all | JSON report below the buttons | No selection means every channel |
+| Publish | Publish selected / all | Channels appear in Tunarr | Channels Tunarr already had are left alone |
+| Guide | Guide URL for Plex | Plex maps decimal channels correctly | Use instead of Tunarr's own XMLTV URL |
+
 ## AI Ops
 
 **URL:** `/settings/ai-ops`
 
-Optional monitoring MCP and gated heals. Playout does not require it. Live heals need an apply window.
+Optional monitoring MCP and gated heals. Playout does not require it. Live heals need an apply window. The card appears only when the AI Ops package or app is installed.
 
 Numbers on the screenshot match the definition list. Arrows and text boxes mark the primary controls.
 

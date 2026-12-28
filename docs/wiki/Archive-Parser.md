@@ -37,7 +37,7 @@ The Schedules web UI is **read-only**. Do not expect a browser “create schedul
 | **Parser scripts** | Bulk Archive.org collection import / dialogs |
 | **Import** | Migrating packs / YAML already on disk |
 
-PBS / Plex / Vimeo Builder builtins are **parked** — see [Channel-Builder-Custom-Sources](Channel-Builder-Custom-Sources).
+PBS / Plex Builder builtins are **parked** (Vimeo removed) — see [Channel-Builder-Custom-Sources](Channel-Builder-Custom-Sources).
 
 ## Related
 

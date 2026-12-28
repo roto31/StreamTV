@@ -65,10 +65,6 @@ When the streaming adapter exists and bedrock changes are **owner-approved**:
 5. Add tests; run golden FFmpeg tests if the adapter uses FFmpeg.
 6. Update `CHANGELOG.md` and sync distributions.
 
-## Vimeo roadmap
-
-Vimeo is registered as `coming_soon` in the built-in registry. When a bedrock adapter is approved, flip `streamtv/builder/sources/builtins/vimeo.py` to `active` and complete the playout checklist above.
-
 ## Publishing
 
 - Wiki: [Channel Builder Custom Sources](https://github.com/roto31/StreamTV/wiki/Channel-Builder-Custom-Sources)

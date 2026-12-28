@@ -2,7 +2,7 @@
 
 Assemble custom StreamTV channels from **Archive.org** and **YouTube** through a guided web wizard or REST API.
 
-First-party Builder sources are **Archive.org** and **YouTube** only. PBS, Plex, and Vimeo Builder builtins are parked under `parked/builder-sources/` (playback adapters for existing inventory may still resolve those URLs).
+First-party Builder sources are **Archive.org** and **YouTube** only. PBS and Plex Builder builtins are parked under `parked/builder-sources/` (playback adapters for existing inventory may still resolve those URLs). Vimeo is not part of the platform.
 
 ## When to use Channel Builder vs Import Channels
 
@@ -87,7 +87,7 @@ npm run build
 
 OpenAPI docs: `/docs#/Channel%20Builder`
 
-Retired Builder auth (PBS / Plex) lives under `parked/builder-sources/` and is **not** part of the live catalog. See [PBS Playwright](guides/PBS_PLAYWRIGHT.md) and [Vimeo gate](guides/VIMEO_BEDROCK_GATE.md).
+Retired Builder auth (PBS / Plex) lives under `parked/builder-sources/` and is **not** part of the live catalog. See [PBS Playwright](guides/PBS_PLAYWRIGHT.md).
 
 ## Ordering modes
 

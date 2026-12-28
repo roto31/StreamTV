@@ -75,7 +75,8 @@ Mirrors the public wiki — edit in [wiki/](wiki/), sync with `scripts/sync_publ
 - [Archive.org operator](guides/ARCHIVE_ORG_OPERATOR.md)
 - [FFmpeg profiles](guides/FFMPEG_PROFILES.md)
 - [YouTube geo-blocks](guides/YOUTUBE_GEO_BLOCKS.md)
-- [Vimeo bedrock gate](guides/VIMEO_BEDROCK_GATE.md)
+- [YouTube request budget](guides/YOUTUBE_REQUEST_BUDGET.md)
+- [Tunarr Remote Streams add-on](guides/TUNARR_REMOTE_ADDON.md)
 - [Soft deploy (no full uvicorn kickstart)](guides/SOFT_DEPLOY.md) — Lesson 51
 - [macOS release CI](macos-release-ci.md) — tag → signed/notarized DMG
 - [Distribution checklist](../DISTRIBUTION_CHECKLIST.md) — preflight + clean-Mac smoke

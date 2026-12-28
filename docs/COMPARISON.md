@@ -82,7 +82,7 @@ If you're using ErsatzTV and want to try StreamTV:
 ## Future Enhancements
 
 StreamTV could add:
-- Support for more streaming sources (Vimeo, Dailymotion, etc.)
+- Support for more streaming sources (community custom sources, etc.)
 - Local media library support (hybrid mode)
 - Advanced transcoding options
 - Better caching mechanisms

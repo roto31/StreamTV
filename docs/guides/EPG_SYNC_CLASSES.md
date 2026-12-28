@@ -45,13 +45,11 @@ plex:
 |--------|---------|
 | `scripts/verify_plex_token.sh` | Plex `reloadGuide` token probe (expect 200) |
 | `scripts/verify_epg_sync.sh` | Scheduled EPG alignment (`--all` + class-A channels) |
-| `scripts/verify_epg_health_loop.sh` | Token + RAM + active-channel alignment + playout-lag heal |
+| `scripts/verify_epg_health_loop.sh` | Token + SSD cache + active-channel alignment + playout-lag heal |
 | `scripts/heal_playout_lag.py` | **Self-heal** saved `last_item_index` stuck behind wall-clock guide (tune-only idle freeze) |
-| `scripts/verify_tunarr_ram.sh` | `/Volumes/TunarrRAM` headroom |
 | `scripts/install-epg-verify-launchagent.sh` | Every 6 hours |
 | `scripts/install-epg-health-launchagent.sh` | Every 30 minutes |
 | `scripts/install-playout-lag-heal-launchagent.sh` | Every 15 minutes (+ RunAtLoad) |
-| `scripts/install-tunarr-ram-verify-launchagent.sh` | Sundays 03:00 |
 | `scripts/plex_class_a_channel_soak.sh` | **8h Plex WebGUI** random class-A retune soak (PIN login in browser) |
 
 ### Idle / tune-only freeze (lesson 2026-07-20)

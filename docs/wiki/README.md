@@ -26,6 +26,8 @@ Canonical copy of the [StreamTV GitHub Wiki](https://github.com/roto31/StreamTV/
 | [Channel-Builder-Custom-Sources.md](Channel-Builder-Custom-Sources.md) | Add custom Builder sources |
 | [Troubleshooting.md](Troubleshooting.md) | Common issues |
 | [Implementation.md](Implementation.md) | Implementation & Integrations (code-traced) |
+| [Tunarr-Remote-Addon.md](Tunarr-Remote-Addon.md) | Publish channels into Tunarr |
+| [YouTube-Request-Budget.md](YouTube-Request-Budget.md) | Shared hourly YouTube limit |
 
 StreamTV ships **macOS only**. The former Linux packaging overlay and StreamTV-linux fork were removed.
 

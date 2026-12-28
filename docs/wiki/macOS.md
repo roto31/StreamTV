@@ -60,7 +60,7 @@ From a source checkout:
 ### Media Sources
 - **YouTube**: Direct streaming (Builder first-party)
 - **Archive.org**: Public-domain / collection content (Builder first-party)
-- PBS / Plex / Vimeo Builder builtins are **parked** (not first-party in current Builder)
+- PBS / Plex Builder builtins are **parked** (not first-party in current Builder); Vimeo is not part of the platform
 
 ### Streaming Modes
 - **Continuous**: Timeline-based continuous playout (ErsatzTV-**inspired** YAML directives)
